@@ -8,16 +8,22 @@
  * the policy layer (`.dsh/pms.yml`) and one settings panel that reports where
  * each contribution came from.
  *
- * Phases 1-3 cover the package shape, the layer engine and the instructions and
- * skills adapters; the MCP gateway and the settings panel follow (see
+ * Phases 1-4 cover the package shape, the layer engine, the instructions and
+ * skills adapters, and the MCP gateway; the settings panel follows (see
  * DevLog/merge-project-plugins-into-dsh-pms/plan.md).
  *
  * @module dsh-pms
  */
 import z from '@deepseek-ai/schemastery'
+import { nodeProbe } from './lib/chain.js'
 import { createInstructionsMount } from './lib/instructions.js'
-import { DEFAULT_SKILL_DIRS } from './lib/layers.js'
+import { applyPolicy, collectMcpServers } from './lib/mcp.js'
+import { resolveDshHome } from './lib/mcp-catalog.js'
+import { createMcpMount } from './lib/mcp-gateway.js'
+import { buildLayers, DEFAULT_MCP_FILES, DEFAULT_POLICY_FILES, DEFAULT_SKILL_DIRS } from './lib/layers.js'
 import { createSkillsMount } from './lib/skills.js'
+import { loadYaml } from './lib/yaml.js'
+import { effectiveWorkingDirectory } from './lib/working-directory.js'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'pms'
@@ -29,10 +35,7 @@ export const inject = []
 export const DEFAULT_ROOT_MARKERS = ['.git']
 /** Maximum number of parent directories visited above the working directory. */
 export const DEFAULT_MAX_DEPTH = 16
-/** Strategy file probed in each level, most specific format first. */
-export const DEFAULT_POLICY_FILES = ['.dsh/pms.yml', '.dsh/pms.yaml', '.dsh/pms.json']
-/** MCP configuration files probed in each level, most specific format first. */
-export const DEFAULT_MCP_FILES = ['.dsh/mcp.yml', '.dsh/mcp.yaml', '.dsh/mcp.json', '.mcp.json']
+export { DEFAULT_MCP_FILES, DEFAULT_POLICY_FILES } from './lib/layers.js'
 /** Prompt section name this plugin owns for the boundary-to-project-root segment. */
 export const INSTRUCTIONS_SECTION = 'project:pms-instructions'
 /** Placement: after the deployment persona, before tool guidance. */
@@ -64,7 +67,9 @@ export const Config = z.object({
     .object({
       progressive: z.boolean().default(true),
       idleTtlMs: z.number().default(600000),
-      catalogAutoProbe: z.boolean().default(false)
+      catalogAutoProbe: z.boolean().default(false),
+      connectTimeoutMs: z.number().default(60000),
+      probeTimeoutMs: z.number().default(15000)
     })
     .default({})
 })
@@ -95,7 +100,9 @@ export function resolveSettings(config = {}) {
     mcp: {
       progressive: config?.mcp?.progressive !== false,
       idleTtlMs: config?.mcp?.idleTtlMs ?? 600000,
-      catalogAutoProbe: config?.mcp?.catalogAutoProbe === true
+      catalogAutoProbe: config?.mcp?.catalogAutoProbe === true,
+      connectTimeoutMs: config?.mcp?.connectTimeoutMs ?? 60000,
+      probeTimeoutMs: config?.mcp?.probeTimeoutMs ?? 15000
     }
   }
 }
@@ -105,7 +112,7 @@ export function resolveSettings(config = {}) {
  * @param ctx - Host plugin context owning the lifecycle.
  * @param config - plugin configuration; every field is optional.
  */
-export function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}) {
   const settings = resolveSettings(config)
   const line = `loaded (boundary=${settings.boundary || '(unset)'}, progressive=${settings.mcp.progressive})`
   ctx.logger.info(`dsh-pms: ${line}`)
@@ -114,36 +121,146 @@ export function apply(ctx, config = {}) {
   const trace = settings.debug ? (message) => process.stderr.write(`dsh-pms: ${message}\n`) : () => {}
   settings.trace = settings.debug ? trace : undefined
   if (settings.debug) trace(line)
+  const probe = nodeProbe()
+  const dshHome = resolveDshHome()
+  let parseDocument
+  try {
+    const yaml = await loadYaml()
+    parseDocument = (text, path) => (/\\.json$/i.test(path) ? JSON.parse(text) : yaml.parse(text))
+  } catch (error) {
+    ctx.logger.warn(`dsh-pms: ${messageOf(error)}; only JSON configuration will be read`)
+    trace(`yaml unavailable: ${messageOf(error)}`)
+    parseDocument = (text, path) => {
+      if (!/\\.json$/i.test(path)) throw new Error('YAML support is unavailable')
+      return JSON.parse(text)
+    }
+  }
+  const workingDirectory = ctx.get('workingDirectory')
   /** Live per-Agent mounts, disposed with their Agent. */
   const mounted = new Map()
-  ctx.on('agent/created', ({ agent }) => {
+  /** Live Agents by session id, so a directory move can find the Agent it moved. */
+  const liveAgents = new Map()
+  /** Serialized remounts per Agent. */
+  const remounting = new Map()
+
+  /**
+   * Resolve the layered configuration and mount the three adapters for one Agent.
+   * @param agent - the Agent created or moved.
+   */
+  const mountAgent = (agent) => {
     if (settings.agents === 'root' && isChildAgent(agent)) return
+    const cwd = effectiveWorkingDirectory(workingDirectory, agent.session)
     const fibers = []
-    try {
-      if (settings.instructions.enabled) {
+    if (settings.instructions.enabled) {
+      fibers.push(
+        agent.ctx.plugin(
+          createInstructionsMount(settings, {
+            onDiagnostics: ({ cwd: resolved, directories, files, rendered }) => {
+              trace(`session ${agent.session.id} instructions cwd=${resolved} levels=${directories.length} files=${files.length} bytes=${rendered.text.length}`)
+            }
+          })
+        )
+      )
+    }
+    fibers.push(agent.ctx.plugin(createSkillsMount(settings)))
+    if (typeof cwd === 'string' && cwd.length > 0) {
+      try {
+        const snapshot = buildLayers(cwd, {
+          boundary: settings.boundary,
+          rootMarkers: settings.rootMarkers,
+          maxDepth: settings.maxDepth,
+          includeBoundary: settings.includeBoundary,
+          policyFiles: settings.policyFiles,
+          mcpFiles: settings.mcpFiles,
+          skillDirs: settings.skillDirs,
+          probe,
+          parseDocument
+        })
+        for (const warning of snapshot.warnings) trace(warning)
+        const collected = collectMcpServers(snapshot.layers, {
+          probe,
+          parseYaml: (text) => parseDocument(text, 'inline.yml'),
+          env: process.env,
+          onMissing: (variable, path) => trace(`${path}: environment variable ${variable} is unset`)
+        })
+        const { servers } = applyPolicy(collected.entries, snapshot.layers, snapshot.effective.mcp.disable)
+        const projectNames = new Set(servers.map((server) => server.serverName))
+        const globals = globalMcpServers(ctx, projectNames)
+        const progressive = snapshot.effective.mcp.progressive
         fibers.push(
           agent.ctx.plugin(
-            createInstructionsMount(settings, {
-              onDiagnostics: ({ cwd, directories, files, rendered }) => {
-                trace(
-                  `session ${agent.session.id} instructions cwd=${cwd} levels=${directories.length} files=${files.length} bytes=${rendered.text.length}`
-                )
-              }
+            createMcpMount({
+              settings,
+              agent,
+              servers: servers.map((server) => ({ ...server, progressive: server.config?.progressive !== false && progressive })),
+              globals,
+              dshHome,
+              trace
             })
           )
         )
+        trace(
+          `session ${agent.session.id} mcp project=${servers.length} global=${globals.length} disabled=${snapshot.effective.mcp.disable.length}`
+        )
+      } catch (error) {
+        ctx.logger.warn(`dsh-pms: session ${agent.session.id} has no MCP layer: ${messageOf(error)}`)
+        trace(`session ${agent.session.id} mcp layer failed: ${messageOf(error)}`)
       }
-      fibers.push(agent.ctx.plugin(createSkillsMount(settings)))
-      mounted.set(agent, fibers)
+    }
+    mounted.set(agent, { fibers, cwd })
+  }
+
+  /** Tear this Agent's mounts down and mount them again. */
+  const remount = (agent) => {
+    const previous = remounting.get(agent) ?? Promise.resolve()
+    const next = previous
+      .then(async () => {
+        if (liveAgents.get(agent.session.id) !== agent) return
+        const state = mounted.get(agent)
+        if (state === undefined) return
+        mounted.delete(agent)
+        for (const fiber of state.fibers) {
+          try {
+            await fiber?.dispose?.()
+          } catch (error) {
+            trace(`dispose failed: ${messageOf(error)}`)
+          }
+        }
+        mountAgent(agent)
+      })
+      .catch((error) => {
+        ctx.logger.warn(`dsh-pms: remount of session ${agent.session.id} failed: ${messageOf(error)}`)
+      })
+      .finally(() => {
+        if (remounting.get(agent) === next) remounting.delete(agent)
+      })
+    remounting.set(agent, next)
+    return next
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    liveAgents.set(agent.session.id, agent)
+    try {
+      mountAgent(agent)
     } catch (error) {
       ctx.logger.warn(`dsh-pms: session ${agent.session.id} is not mounted: ${messageOf(error)}`)
     }
   })
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'working-directory/change') return
+    const agent = liveAgents.get(session.id)
+    if (agent === undefined) return
+    const cwd = effectiveWorkingDirectory(workingDirectory, session)
+    const state = mounted.get(agent)
+    if (state !== undefined && state.cwd === cwd) return
+    void remount(agent)
+  })
   ctx.on('agent/disposed', ({ agent }) => {
-    const fibers = mounted.get(agent)
-    if (fibers === undefined) return
+    liveAgents.delete(agent.session.id)
+    const state = mounted.get(agent)
+    if (state === undefined) return
     mounted.delete(agent)
-    for (const fiber of fibers) {
+    for (const fiber of state.fibers) {
       Promise.resolve(fiber?.dispose?.()).catch((error) => {
         ctx.logger.warn(`dsh-pms: cleanup for session ${agent.session.id} failed: ${messageOf(error)}`)
       })
@@ -151,7 +268,33 @@ export function apply(ctx, config = {}) {
   })
   ctx.effect(() => () => {
     mounted.clear()
+    liveAgents.clear()
+    remounting.clear()
   }, 'pms.lifecycle')
+}
+
+/**
+ * Read the profile's own MCP rows so the gateway can reuse them.
+ * @param ctx - Host plugin context carrying the loader.
+ * @param exclude - project server names already owned by the chain.
+ * @returns Global server records.
+ */
+function globalMcpServers(ctx, exclude) {
+  const servers = []
+  try {
+    for (const entry of ctx.loader.entries()) {
+      if (entry?.options?.name !== '@deepseek-ai/dsh-mcp-client') continue
+      if (entry.disabled === true) continue
+      const config = entry.options.config
+      const serverName = config?.serverName
+      if (typeof serverName !== 'string' || serverName.length === 0) continue
+      if (exclude.has(serverName)) continue
+      servers.push({ serverName, config, sourcePath: `profile:${entry.id}` })
+    }
+  } catch (error) {
+    ctx.logger.warn(`dsh-pms: cannot read the profile MCP rows: ${messageOf(error)}`)
+  }
+  return servers
 }
 
 /**
