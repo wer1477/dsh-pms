@@ -20,6 +20,7 @@ import { createInstructionsMount } from './lib/instructions.js'
 import { applyPolicy, collectMcpServers } from './lib/mcp.js'
 import { resolveDshHome } from './lib/mcp-catalog.js'
 import { createMcpMount } from './lib/mcp-gateway.js'
+import { PmsPanelGateway } from './lib/panel.js'
 import { buildLayers, DEFAULT_MCP_FILES, DEFAULT_POLICY_FILES, DEFAULT_SKILL_DIRS } from './lib/layers.js'
 import { createSkillsMount } from './lib/skills.js'
 import { loadYaml } from './lib/yaml.js'
@@ -135,6 +136,10 @@ export async function apply(ctx, config = {}) {
       return JSON.parse(text)
     }
   }
+  /* The panel remote is mounted once on the host plane; it resolves the
+     directory from the requested argument or the most recent live session. */
+  ctx.plugin(PmsPanelGateway, { settings, parseDocument })
+  settings.parseDocument = parseDocument
   const workingDirectory = ctx.get('workingDirectory')
   /** Live per-Agent mounts, disposed with their Agent. */
   const mounted = new Map()
