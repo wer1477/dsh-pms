@@ -1,0 +1,7 @@
+# Bundle patch: one host row. The browser half is discovered through this row's
+# package name — never insert a second row for it, or headless would import the
+# browser file as ESM.
+- insert:
+    - id: pms
+      name: 'dsh-pms'
+      config: {}

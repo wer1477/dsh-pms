@@ -1,0 +1,46 @@
+{
+  "name": "dsh-pms",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Layered instructions, MCP servers and skills for the DeepSeek Harness: one ancestor chain, one gateway per MCP server, one settings panel.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "engines": {
+    "dsh": "^0.2.2-rc.3"
+  },
+  "dependencies": {
+    "yaml": "^2.6.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-agent-instructions": "^0.2.2-rc.3",
+    "@deepseek-ai/dsh-mcp-client": "^0.2.2-rc.3",
+    "@deepseek-ai/dsh-skill-filesystem": "^0.2.2-rc.3",
+    "@deepseek-ai/schemastery": "~3.18.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
