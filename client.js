@@ -190,11 +190,22 @@ window.__ModuleLoader__.load({
             h(Cell, { mono: true, title: row.endpoint }, row.transport === 'stdio' ? `stdio · ${row.endpoint}` : `http · ${row.endpoint}`),
             h(Cell, null, row.toolCount === null ? '—' : String(row.toolCount)),
             h(Cell, null, h('span', { style: { color: state.color } }, state.text)),
-            h(Cell, null, h(Toggle, {
-              disabled: row.disabled,
-              busy: props.busy === row.server,
-              onClick: () => props.onToggle(row, !row.disabled),
-            })),
+            h(Cell, null,
+              h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                h(Toggle, {
+                  disabled: row.disabled,
+                  busy: props.busy === row.server,
+                  onClick: () => props.onToggle(row, !row.disabled),
+                }),
+                row.canProbe && (row.toolCount === null || row.catalogOk === false)
+                  ? h('button', {
+                      style: styles.button,
+                      disabled: props.busy === row.server,
+                      onClick: () => props.onProbe(row),
+                      title: '连接一次，读回工具清单并缓存',
+                    }, '探测')
+                  : null,
+              )),
           );
         })),
       );
@@ -275,6 +286,16 @@ window.__ModuleLoader__.load({
         load('');
       }, [load]);
 
+      const probeRow = React.useCallback((row) => {
+        const scope = state.data && state.data.scope;
+        setBusy(row.server);
+        Promise.resolve()
+          .then(() => callRemote('probe', { cwdChoice: scope ? scope.cwd : '', serverName: row.server }))
+          .then(() => load(scope && scope.requested === 'manual' ? scope.cwd : ''))
+          .catch((error) => setState((current) => ({ ...current, error: String((error && error.message) || error) })))
+          .finally(() => setBusy(null));
+      }, [state.data, load]);
+
       const toggle = React.useCallback((kind, row, disabled) => {
         const name = kind === 'mcp' ? row.server : row.name;
         setBusy(name);
@@ -323,7 +344,12 @@ window.__ModuleLoader__.load({
                 style: styles.tab(tab === entry.id),
                 onClick: () => setTab(entry.id),
               }, entry.label))),
-              tab === 'mcp' ? h(McpTable, { rows: data.mcp, busy, onToggle: (row, disabled) => toggle('mcp', row, disabled) }) : null,
+              tab === 'mcp' ? h(McpTable, {
+                rows: data.mcp,
+                busy,
+                onToggle: (row, disabled) => toggle('mcp', row, disabled),
+                onProbe: (row) => probeRow(row),
+              }) : null,
               tab === 'skills' ? h(SkillTable, { rows: data.skills, busy, onToggle: (row, disabled) => toggle('skills', row, disabled) }) : null,
               tab === 'instructions' ? h(InstructionTable, { data: data.instructions }) : null,
               data.warnings && data.warnings.length
