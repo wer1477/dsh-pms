@@ -8,13 +8,16 @@
  * the policy layer (`.dsh/pms.yml`) and one settings panel that reports where
  * each contribution came from.
  *
- * Phase 1 exposes the configuration surface and the package shape only; the
- * layer engine, the three adapters and the MCP gateway are mounted in later
- * phases (see DevLog/merge-project-plugins-into-dsh-pms/plan.md).
+ * Phases 1-3 cover the package shape, the layer engine and the instructions and
+ * skills adapters; the MCP gateway and the settings panel follow (see
+ * DevLog/merge-project-plugins-into-dsh-pms/plan.md).
  *
  * @module dsh-pms
  */
 import z from '@deepseek-ai/schemastery'
+import { createInstructionsMount } from './lib/instructions.js'
+import { DEFAULT_SKILL_DIRS } from './lib/layers.js'
+import { createSkillsMount } from './lib/skills.js'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'pms'
@@ -39,6 +42,7 @@ export const DEFAULT_MAX_INSTRUCTION_BYTES = 32768
 
 /** User-facing configuration. */
 export const Config = z.object({
+  skillDirs: z.array(String).default([...DEFAULT_SKILL_DIRS]),
   boundary: z.string().default(''),
   rootMarkers: z.array(String).default([...DEFAULT_ROOT_MARKERS]),
   maxDepth: z.number().default(DEFAULT_MAX_DEPTH),
@@ -79,6 +83,7 @@ export function resolveSettings(config = {}) {
     agents: config?.agents === 'root' ? 'root' : 'all',
     policyFiles: config?.policyFiles ?? [...DEFAULT_POLICY_FILES],
     mcpFiles: config?.mcpFiles ?? [...DEFAULT_MCP_FILES],
+    skillDirs: config?.skillDirs ?? [...DEFAULT_SKILL_DIRS],
     watch: config?.watch !== false,
     debug: config?.debug === true,
     instructions: {
@@ -102,10 +107,68 @@ export function resolveSettings(config = {}) {
  */
 export function apply(ctx, config = {}) {
   const settings = resolveSettings(config)
-  const line = `dsh-pms: loaded (boundary=${settings.boundary || '(unset)'}, progressive=${settings.mcp.progressive})`
-  ctx.logger.info(line)
+  const line = `loaded (boundary=${settings.boundary || '(unset)'}, progressive=${settings.mcp.progressive})`
+  ctx.logger.info(`dsh-pms: ${line}`)
   /* A one-shot run (headless) shows no logger output, so a debug profile also
      writes the activation line where the operator sees it. */
-  if (settings.debug) process.stderr.write(`${line}\n`)
-  ctx.effect(() => () => {}, 'pms.lifecycle')
+  const trace = settings.debug ? (message) => process.stderr.write(`dsh-pms: ${message}\n`) : () => {}
+  settings.trace = settings.debug ? trace : undefined
+  if (settings.debug) trace(line)
+  /** Live per-Agent mounts, disposed with their Agent. */
+  const mounted = new Map()
+  ctx.on('agent/created', ({ agent }) => {
+    if (settings.agents === 'root' && isChildAgent(agent)) return
+    const fibers = []
+    try {
+      if (settings.instructions.enabled) {
+        fibers.push(
+          agent.ctx.plugin(
+            createInstructionsMount(settings, {
+              onDiagnostics: ({ cwd, directories, files, rendered }) => {
+                trace(
+                  `session ${agent.session.id} instructions cwd=${cwd} levels=${directories.length} files=${files.length} bytes=${rendered.text.length}`
+                )
+              }
+            })
+          )
+        )
+      }
+      fibers.push(agent.ctx.plugin(createSkillsMount(settings)))
+      mounted.set(agent, fibers)
+    } catch (error) {
+      ctx.logger.warn(`dsh-pms: session ${agent.session.id} is not mounted: ${messageOf(error)}`)
+    }
+  })
+  ctx.on('agent/disposed', ({ agent }) => {
+    const fibers = mounted.get(agent)
+    if (fibers === undefined) return
+    mounted.delete(agent)
+    for (const fiber of fibers) {
+      Promise.resolve(fiber?.dispose?.()).catch((error) => {
+        ctx.logger.warn(`dsh-pms: cleanup for session ${agent.session.id} failed: ${messageOf(error)}`)
+      })
+    }
+  })
+  ctx.effect(() => () => {
+    mounted.clear()
+  }, 'pms.lifecycle')
+}
+
+/**
+ * Whether an Agent is a delegation child rather than a top-level session.
+ * @param agent - candidate Agent.
+ * @returns True when the session records a non-zero delegation depth.
+ */
+function isChildAgent(agent) {
+  const depth = agent.session?.header?.delegationDepth
+  return typeof depth === 'number' && depth > 0
+}
+
+/**
+ * Render an unknown thrown value as one line.
+ * @param error - thrown value.
+ * @returns Its message.
+ */
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error)
 }

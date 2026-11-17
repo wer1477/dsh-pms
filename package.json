@@ -20,6 +20,9 @@
     "docs",
     "icon.svg"
   ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "engines": {
     "dsh": "^0.2.2-rc.3"
   },
