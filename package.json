@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Layered instructions, MCP servers and skills for the DeepSeek Harness: one ancestor chain, one gateway per MCP server, one settings panel.",
+  "description": "Layered instructions, MCP servers and skills for the DeepSeek Harness: one ancestor chain, one settings panel.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

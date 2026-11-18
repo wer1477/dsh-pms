@@ -8,8 +8,8 @@
  * the policy layer (`.dsh/pms.yml`) and one settings panel that reports where
  * each contribution came from.
  *
- * Phases 1-4 cover the package shape, the layer engine, the instructions and
- * skills adapters, and the MCP gateway; the settings panel follows (see
+ * The package covers the layer engine, the instructions and skills adapters,
+ * the MCP mount and the settings panel (see
  * DevLog/merge-project-plugins-into-dsh-pms/plan.md).
  *
  * @module dsh-pms
@@ -18,8 +18,7 @@ import z from '@deepseek-ai/schemastery'
 import { nodeProbe } from './lib/chain.js'
 import { createInstructionsMount } from './lib/instructions.js'
 import { applyPolicy, collectMcpServers } from './lib/mcp.js'
-import { resolveDshHome } from './lib/mcp-catalog.js'
-import { createMcpMount } from './lib/mcp-gateway.js'
+import { createMcpMount } from './lib/mcp-mount.js'
 import { PmsPanelGateway } from './lib/panel.js'
 import { buildLayers, DEFAULT_MCP_FILES, DEFAULT_POLICY_FILES, DEFAULT_SKILL_DIRS } from './lib/layers.js'
 import { createSkillsMount } from './lib/skills.js'
@@ -63,15 +62,6 @@ export const Config = z.object({
       maxSourceBytes: z.number().default(1048576),
       order: z.number().default(DEFAULT_INSTRUCTIONS_ORDER)
     })
-    .default({}),
-  mcp: z
-    .object({
-      progressive: z.boolean().default(true),
-      idleTtlMs: z.number().default(600000),
-      catalogAutoProbe: z.boolean().default(false),
-      connectTimeoutMs: z.number().default(60000),
-      probeTimeoutMs: z.number().default(15000)
-    })
     .default({})
 })
 
@@ -97,13 +87,6 @@ export function resolveSettings(config = {}) {
       maxBytes: config?.instructions?.maxBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES,
       maxSourceBytes: config?.instructions?.maxSourceBytes ?? 1048576,
       order: config?.instructions?.order ?? DEFAULT_INSTRUCTIONS_ORDER
-    },
-    mcp: {
-      progressive: config?.mcp?.progressive !== false,
-      idleTtlMs: config?.mcp?.idleTtlMs ?? 600000,
-      catalogAutoProbe: config?.mcp?.catalogAutoProbe === true,
-      connectTimeoutMs: config?.mcp?.connectTimeoutMs ?? 60000,
-      probeTimeoutMs: config?.mcp?.probeTimeoutMs ?? 15000
     }
   }
 }
@@ -115,7 +98,7 @@ export function resolveSettings(config = {}) {
  */
 export async function apply(ctx, config = {}) {
   const settings = resolveSettings(config)
-  const line = `loaded (boundary=${settings.boundary || '(unset)'}, progressive=${settings.mcp.progressive})`
+  const line = `loaded (boundary=${settings.boundary || '(unset)'})`
   ctx.logger.info(`dsh-pms: ${line}`)
   /* A one-shot run (headless) shows no logger output, so a debug profile also
      writes the activation line where the operator sees it. */
@@ -123,7 +106,6 @@ export async function apply(ctx, config = {}) {
   settings.trace = settings.debug ? trace : undefined
   if (settings.debug) trace(line)
   const probe = nodeProbe()
-  const dshHome = resolveDshHome()
   let parseDocument
   try {
     const yaml = await loadYaml()
@@ -189,23 +171,9 @@ export async function apply(ctx, config = {}) {
           onMissing: (variable, path) => trace(`${path}: environment variable ${variable} is unset`)
         })
         const { servers } = applyPolicy(collected.entries, snapshot.layers, snapshot.effective.mcp.disable)
-        const projectNames = new Set(servers.map((server) => server.serverName))
-        const globals = globalMcpServers(ctx, projectNames)
-        const progressive = snapshot.effective.mcp.progressive
-        fibers.push(
-          agent.ctx.plugin(
-            createMcpMount({
-              settings,
-              agent,
-              servers: servers.map((server) => ({ ...server, progressive: server.config?.progressive !== false && progressive })),
-              globals,
-              dshHome,
-              trace
-            })
-          )
-        )
+        fibers.push(agent.ctx.plugin(createMcpMount({ agent, servers, trace })))
         trace(
-          `session ${agent.session.id} mcp project=${servers.length} global=${globals.length} disabled=${snapshot.effective.mcp.disable.length}`
+          `session ${agent.session.id} mcp servers=${servers.length} disabled=${snapshot.effective.mcp.disable.length}`
         )
       } catch (error) {
         ctx.logger.warn(`dsh-pms: session ${agent.session.id} has no MCP layer: ${messageOf(error)}`)
@@ -276,30 +244,6 @@ export async function apply(ctx, config = {}) {
     liveAgents.clear()
     remounting.clear()
   }, 'pms.lifecycle')
-}
-
-/**
- * Read the profile's own MCP rows so the gateway can reuse them.
- * @param ctx - Host plugin context carrying the loader.
- * @param exclude - project server names already owned by the chain.
- * @returns Global server records.
- */
-function globalMcpServers(ctx, exclude) {
-  const servers = []
-  try {
-    for (const entry of ctx.loader.entries()) {
-      if (entry?.options?.name !== '@deepseek-ai/dsh-mcp-client') continue
-      if (entry.disabled === true) continue
-      const config = entry.options.config
-      const serverName = config?.serverName
-      if (typeof serverName !== 'string' || serverName.length === 0) continue
-      if (exclude.has(serverName)) continue
-      servers.push({ serverName, config, sourcePath: `profile:${entry.id}` })
-    }
-  } catch (error) {
-    ctx.logger.warn(`dsh-pms: cannot read the profile MCP rows: ${messageOf(error)}`)
-  }
-  return servers
 }
 
 /**

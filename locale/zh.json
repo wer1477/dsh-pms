@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "分层配置",
-    "description": "沿目录祖先链继承 AGENTS.md 提示词、MCP 服务器与技能；每个 MCP 服务器只暴露一个网关工具；设置页可查看每一项来自哪一层。",
+    "description": "沿目录祖先链继承 AGENTS.md 提示词、MCP 服务器与技能；每个服务器按链上最近一层整装挂载；设置页可查看每一项来自哪一层。",
     "detail": "docs/DETAIL.md"
   }
 }

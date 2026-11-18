@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Layered configuration",
-    "description": "Inherits AGENTS.md instructions, MCP servers and skills along the directory ancestor chain, exposes each configured MCP server as a single gateway tool, and reports which level contributes what.",
+    "description": "Inherits AGENTS.md instructions, MCP servers and skills along the directory ancestor chain, mounts each server whole from the nearest level, and reports which level contributes what.",
     "detail": "docs/DETAIL.md"
   }
 }

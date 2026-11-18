@@ -16,7 +16,7 @@ test('a full document is parsed', () => {
       inherit: false,
       order: 5,
       instructions: { disable: true },
-      mcp: { disable: ['arxiv'], enable: ['exa'], progressive: false },
+      mcp: { disable: ['arxiv'], enable: ['exa'] },
       skills: { disable: ['peer-review'] }
     },
     { filePath: 'x.yml' }
@@ -27,7 +27,6 @@ test('a full document is parsed', () => {
   assert.equal(policy.instructions.disable, true)
   assert.deepEqual(policy.mcp.disable, ['arxiv'])
   assert.deepEqual(policy.mcp.enable, ['exa'])
-  assert.equal(policy.mcp.progressive, false)
   assert.deepEqual(policy.skills.disable, ['peer-review'])
 })
 
@@ -59,14 +58,12 @@ test('a nearer disable adds to a farther one and enable cancels it', () => {
   assert.deepEqual(effective.mcp.disable, ['arxiv', 'tavily'])
   assert.equal(effective.order, 2)
   assert.equal(effective.inherit, true)
-  assert.equal(effective.mcp.progressive, true)
 })
 
 test('a nearer level overrides scalar knobs only when it declares them', () => {
-  const far = { path: '/a/pms.yml', policy: parsePolicy({ mcp: { progressive: false }, instructions: { disable: true } }).policy }
+  const far = { path: '/a/pms.yml', policy: parsePolicy({ order: 3, instructions: { disable: true } }).policy }
   const near = { path: '/a/b/pms.yml', policy: parsePolicy({ order: 7 }).policy }
   const { effective } = mergePolicies([far, near])
-  assert.equal(effective.mcp.progressive, false)
   assert.equal(effective.instructions.disable, true)
   assert.equal(effective.order, 7)
 })

@@ -85,7 +85,7 @@ test('an unreadable or malformed policy warns and contributes nothing', () => {
 })
 
 test('a JSON policy file is accepted by the injected parser', () => {
-  const text = '{"mcp": {"progressive": false}}'
+  const text = '{"mcp": {"disable": ["arxiv"]}}'
   const probe = probeFrom({ files: ['/home/u/AI/.dsh/pms.json'], text: { '/home/u/AI/.dsh/pms.json': text } })
   const snapshot = buildLayers(CWD, {
     boundary: '$HOME',
@@ -94,7 +94,7 @@ test('a JSON policy file is accepted by the injected parser', () => {
     parseDocument: (source) => JSON.parse(source),
     policyFiles: ['.dsh/pms.json']
   })
-  assert.equal(snapshot.effective.mcp.progressive, false)
+  assert.deepEqual(snapshot.effective.mcp.disable, ['arxiv'])
 })
 
 test('without a boundary the snapshot degrades to the marker chain', () => {
