@@ -174,8 +174,26 @@ window.__ModuleLoader__.load({
 
     function McpTable(props) {
       const rows = props.rows || [];
-      if (rows.length === 0) return h('div', { style: styles.muted }, '这个目录链没有声明 MCP 服务器。');
-      return h(
+      const lazy = {
+        enabled: !props.lazy || props.lazy.enabled !== false,
+        eagerServers: Array.isArray(props.lazy && props.lazy.eagerServers) ? props.lazy.eagerServers : [],
+      };
+      const header = h('div', { style: { ...styles.header, marginBottom: 8 } },
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' } },
+          h('input', {
+            type: 'checkbox',
+            checked: lazy.enabled,
+            disabled: props.busy === '__lazy__',
+            onChange: (event) => props.onSetLazy(event.target.checked),
+          }),
+          'MCP 延迟加载（按需解锁工具）'),
+        h('span', { style: styles.muted }, lazy.enabled
+          ? (lazy.eagerServers.length > 0 ? `常驻：${lazy.eagerServers.join('、')}` : '全部服务器按需加载')
+          : '总开关关闭，全部常驻'));
+      if (rows.length === 0) {
+        return h('div', null, header, h('div', { style: styles.muted }, '这个目录链没有声明 MCP 服务器。'));
+      }
+      return h('div', null, header, h(
         'table',
         { style: styles.table },
         h('thead', null, h('tr', null,
@@ -184,16 +202,35 @@ window.__ModuleLoader__.load({
           h('th', { style: styles.th }, '传输'),
           h('th', { style: styles.th }, '工具'),
           h('th', { style: styles.th }, '状态'),
+          h('th', { style: styles.th }, '加载'),
           h('th', { style: styles.th }, '开关'),
         )),
         h('tbody', null, rows.map((row) => {
           const state = stateLabel('mcp', row);
-          return h(Row, { key: `${row.kind}:${row.server}` },
+          const isLazy = row.loadingMode === undefined
+            ? !lazy.eagerServers.includes(row.server)
+            : row.loadingMode === 'lazy';
+          return h(Row, { key: `${row.kind}:${row.server}`, dim: row.disabled },
             h(Cell, null, h('div', null, row.server), row.description ? h('div', { style: styles.muted }, row.description) : null),
             h(Cell, null, layerBadge(row.layer, row.layerDepth)),
             h(Cell, { mono: true, title: row.endpoint }, row.transport === 'stdio' ? `stdio · ${row.endpoint}` : `http · ${row.endpoint}`),
-            h(Cell, null, row.toolCount === null ? '—' : String(row.toolCount)),
+            h(Cell, { title: row.catalogSource === 'live' ? '实时注册表' : row.catalogSource === 'cache' ? '本地缓存' : '尚无目录' },
+              row.toolCount === null ? '—'
+                : row.liveToolCount !== null && row.liveToolCount !== undefined
+                    && row.cachedToolCount !== null && row.cachedToolCount !== undefined
+                    && row.liveToolCount !== row.cachedToolCount
+                  ? `${row.liveToolCount}（缓存 ${row.cachedToolCount}）`
+                  : String(row.toolCount)),
             h(Cell, null, h('span', { style: { color: state.color } }, state.text)),
+            h(Cell, null,
+              lazy.enabled
+                ? h('button', {
+                    style: { ...styles.button, borderColor: isLazy ? COLORS.warn : COLORS.active, color: isLazy ? COLORS.warn : COLORS.active },
+                    disabled: props.busy === row.server,
+                    title: isLazy ? '点击设为常驻' : '点击设为延迟',
+                    onClick: () => props.onSetEager(row, !isLazy),
+                  }, isLazy ? '延迟' : '常驻')
+                : h('span', { style: styles.muted }, '常驻')),
             h(Cell, null,
               h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
                 h(Toggle, {
@@ -212,7 +249,7 @@ window.__ModuleLoader__.load({
               )),
           );
         })),
-      );
+      ));
     }
 
     function SkillTable(props) {
@@ -312,6 +349,24 @@ window.__ModuleLoader__.load({
           .finally(() => setBusy(null));
       }, [state.data, load]);
 
+      const setLazyLoading = React.useCallback((enabled) => {
+        setBusy('__lazy__');
+        Promise.resolve()
+          .then(() => callRemote('setLazyLoading', { enabled }))
+          .then(() => load(state.data && state.data.scope && state.data.scope.requested === 'manual' ? state.data.scope.cwd : ''))
+          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
+          .finally(() => setBusy(null));
+      }, [state.data, load]);
+
+      const setServerEager = React.useCallback((row, eager) => {
+        setBusy(row.server);
+        Promise.resolve()
+          .then(() => callRemote('setServerEager', { serverName: row.server, eager }))
+          .then(() => load(state.data && state.data.scope && state.data.scope.requested === 'manual' ? state.data.scope.cwd : ''))
+          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
+          .finally(() => setBusy(null));
+      }, [state.data, load]);
+
       const data = state.data;
       const tabs = [
         { id: 'mcp', label: data ? `MCP (${(data.mcp || []).length})` : 'MCP' },
@@ -350,9 +405,12 @@ window.__ModuleLoader__.load({
               }, entry.label))),
               tab === 'mcp' ? h(McpTable, {
                 rows: data.mcp,
+                lazy: data.mcpLazyLoading,
                 busy,
                 onToggle: (row, disabled) => toggle('mcp', row, disabled),
                 onProbe: (row) => probeRow(row),
+                onSetLazy: setLazyLoading,
+                onSetEager: setServerEager,
               }) : null,
               tab === 'skills' ? h(SkillTable, { rows: data.skills, busy, onToggle: (row, disabled) => toggle('skills', row, disabled) }) : null,
               tab === 'instructions' ? h(InstructionTable, { data: data.instructions }) : null,

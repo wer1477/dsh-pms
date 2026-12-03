@@ -19,8 +19,11 @@ import { nodeProbe } from './lib/chain.js'
 import { globalConfigPath, resolveEffectiveConfig, watchGlobalConfig } from './lib/global-config.js'
 import { createInstructionsMount } from './lib/instructions.js'
 import { applyPolicy, collectMcpServers } from './lib/mcp.js'
+import { DISCLOSURE_RECORD, createDisclosureStore, disclosurePayload } from './lib/mcp-disclosure.js'
 import { createMcpMount } from './lib/mcp-mount.js'
 import { PmsPanelGateway } from './lib/panel.js'
+import { resolveDshHome } from './lib/platform.js'
+import { profileServerRows } from './lib/profile-servers.js'
 import { buildLayers, DEFAULT_MCP_FILES, DEFAULT_POLICY_FILES, DEFAULT_SKILL_DIRS } from './lib/layers.js'
 import { createSkillsMount } from './lib/skills.js'
 import { loadYaml } from './lib/yaml.js'
@@ -147,9 +150,7 @@ export async function apply(ctx, config = {}) {
     }
   }
   settings.parseDocument = parseDocument
-  /* The panel remote is mounted once on the host plane; it resolves the
-     directory from the requested argument or the most recent live session. */
-  ctx.plugin(PmsPanelGateway, { settings, parseDocument })
+  const dshHome = resolveDshHome(process.env)
   const workingDirectory = ctx.get('workingDirectory')
   /** Live per-Agent mounts, disposed with their Agent. */
   const mounted = new Map()
@@ -157,6 +158,20 @@ export async function apply(ctx, config = {}) {
   const liveAgents = new Map()
   /** Serialized remounts per Agent. */
   const remounting = new Map()
+  /** One disclosure set for the process, keyed by session and restored on mount. */
+  let disclosureWarningShown = false
+  const disclosure = createDisclosureStore({
+    persist: (sessionId, added) => {
+      const live = liveAgents.get(sessionId)
+      if (live === undefined) return
+      void persistDisclosureRecord(live.session, added).catch((error) => {
+        if (disclosureWarningShown) return
+        disclosureWarningShown = true
+        ctx.logger.warn(`dsh-pms: MCP disclosure cannot be written to the session log: ${messageOf(error)}`)
+      })
+    },
+    onError: (error) => trace(`disclosure listener failed: ${messageOf(error)}`)
+  })
 
   /** Options shared by every layer-engine call in this mount. */
   const layerOptions = () => ({
@@ -212,10 +227,25 @@ export async function apply(ctx, config = {}) {
           env: process.env,
           onMissing: (variable, path) => trace(`${path}: environment variable ${variable} is unset`)
         })
-        const { servers } = applyPolicy(collected.entries, snapshot.layers, snapshot.effective.mcp.disable)
-        fibers.push(agent.ctx.plugin(createMcpMount({ agent, servers, trace })))
+        const { servers, withheld } = applyPolicy(collected.entries, snapshot.layers, snapshot.effective.mcp.disable)
+        let globals = []
+        try {
+          const owned = new Set([...servers, ...withheld].map((server) => server.serverName))
+          globals = profileServerRows(ctx.loader?.entries?.() ?? [], owned)
+        } catch (error) {
+          trace(`profile MCP rows unavailable: ${messageOf(error)}`)
+        }
+        fibers.push(agent.ctx.plugin(createMcpMount({
+          settings,
+          agent,
+          servers,
+          globals,
+          dshHome,
+          disclosure,
+          trace
+        })))
         trace(
-          `session ${agent.session.id} mcp servers=${servers.length} disabled=${snapshot.effective.mcp.disable.length}`
+          `session ${agent.session.id} mcp servers=${servers.length} profile=${globals.length} disabled=${snapshot.effective.mcp.disable.length} lazy=${settings.mcpLazyLoading.enabled}`
         )
       } catch (error) {
         ctx.logger.warn(`dsh-pms: session ${agent.session.id} has no MCP layer: ${messageOf(error)}`)
@@ -318,12 +348,39 @@ export async function apply(ctx, config = {}) {
       })
     : undefined
 
+  /* The panel remote is mounted once on the host plane; it resolves the
+     directory from the requested argument or the most recent live session. Its
+     setting writes go through the same reload path as the file watcher. */
+  ctx.plugin(PmsPanelGateway, {
+    settings,
+    parseDocument,
+    onConfigChanged: () => reload()
+  })
+
   ctx.effect(() => () => {
     watcher?.close()
     mounted.clear()
     liveAgents.clear()
     remounting.clear()
   }, 'pms.lifecycle')
+}
+
+/**
+ * Append one disclosure record to a live session log.
+ *
+ * `appendPluginRecord` is the harness API for an `ignorable`, non-surface
+ * record; it is imported lazily so an older harness that lacks it degrades to
+ * in-process disclosure instead of failing plugin activation.
+ * @param session - live session.
+ * @param added - names newly disclosed.
+ * @returns A promise that resolves after the record is committed.
+ */
+async function persistDisclosureRecord(session, added) {
+  const api = await import('@deepseek-ai/dsh-session')
+  if (typeof api.appendPluginRecord !== 'function') {
+    throw new Error('@deepseek-ai/dsh-session does not expose appendPluginRecord')
+  }
+  api.appendPluginRecord(session, DISCLOSURE_RECORD, disclosurePayload(added))
 }
 
 /**
