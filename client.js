@@ -357,8 +357,34 @@ window.__ModuleLoader__.load({
     function InstructionTable(props) {
       const data = props.data || {};
       const rows = data.rows || [];
+      const counts = rows.reduce((total, row) => {
+        const status = row.status || (row.included === false ? 'omitted' : 'included');
+        total[status] = (total[status] || 0) + 1;
+        return total;
+      }, {});
+      const statusText = (row) => {
+        const status = row.status || (row.included === false ? 'omitted' : 'included');
+        if (status === 'truncated') return '截断';
+        if (status === 'omitted') {
+          if (row.reason === 'disabled') return '已禁用';
+          if (row.reason === 'duplicate' || row.reason === 'shipped-duplicate') return '重复';
+          if (row.reason === 'source-limit') return '超过源上限';
+          if (row.reason === 'unreadable') return '读取失败';
+          return '预算省略';
+        }
+        return '纳入';
+      };
+      const statusColor = (row) => {
+        const status = row.status || (row.included === false ? 'omitted' : 'included');
+        if (status === 'truncated') return COLORS.warn;
+        if (status === 'omitted') return COLORS.inactive;
+        return COLORS.active;
+      };
       const head = h('div', { style: { ...styles.muted, marginBottom: 8 } },
         `本次渲染 ${data.renderedBytes ?? 0} 字节`,
+        ` · 纳入 ${counts.included || 0}`,
+        ` · 截断 ${counts.truncated || 0}`,
+        ` · 省略 ${counts.omitted || 0}`,
         data.truncated ? ' · 已被预算截断' : '',
         data.levels && data.levels.length ? ` · 覆盖层级 ${data.levels.length} 个` : '');
       if (rows.length === 0) {
@@ -373,12 +399,18 @@ window.__ModuleLoader__.load({
           h('th', { style: styles.th }, '字节'),
           h('th', { style: styles.th }, '状态'),
         )),
-        h('tbody', null, rows.map((row) => h(Row, { key: row.path, dim: row.included === false },
-          h(Cell, { mono: true, title: row.path }, row.path),
-          h(Cell, null, layerBadge(row.layer, row.layerDepth)),
-          h(Cell, null, String(row.bytes)),
-          h(Cell, null, row.included === false ? '未纳入' : '纳入'),
-        ))),
+        h('tbody', null, rows.map((row) => {
+          const status = row.status || (row.included === false ? 'omitted' : 'included');
+          const bytes = status === 'truncated' && row.includedBytes !== undefined
+            ? `${row.includedBytes} / ${row.bytes}`
+            : String(row.bytes);
+          return h(Row, { key: row.path, dim: status === 'omitted' },
+            h(Cell, { mono: true, title: row.path }, row.displayPath || row.path),
+            h(Cell, null, layerBadge(row.layer, row.layerDepth)),
+            h(Cell, null, bytes),
+            h(Cell, null, h('span', { style: { color: statusColor(row) } }, statusText(row))),
+          );
+        })),
       ));
     }
 
@@ -412,6 +444,9 @@ window.__ModuleLoader__.load({
       };
       const modeText = boundary.mode === 'boundary' ? '母目录模式' : '.git 模式';
       const resolved = boundary.path ? `解析：${boundary.path}` : '解析：—';
+      const display = boundary.displayPath && boundary.displayPath !== boundary.path
+        ? ` · 显示：${boundary.displayPath}`
+        : '';
       const outside = boundary.mode === 'marker' && typeof boundary.raw === 'string' && boundary.raw.length > 0
         ? '配置的母目录不在当前目录之上，本次按 .git 链计算。'
         : '';
@@ -439,7 +474,7 @@ window.__ModuleLoader__.load({
               onChange: (event) => apply(typeof boundary.raw === 'string' ? boundary.raw : input.trim(), event.target.checked),
             }),
             '包含母目录本身（includeBoundary）'),
-          h('span', { style: styles.muted }, `模式：${modeText} · ${resolved} · 来源：${boundarySourceText(boundary)}`),
+          h('span', { style: styles.muted }, `模式：${modeText} · ${resolved}${display} · 来源：${boundarySourceText(boundary)}`),
         ),
         outside ? h('div', { style: styles.muted }, outside) : null,
       );
@@ -489,6 +524,7 @@ window.__ModuleLoader__.load({
             const tags = configTags(layer.config);
             const inheritBusy = busy[`inherit:${layer.dir}`] !== undefined;
             const boundaryBusy = busy[`boundary:${layer.dir}`] !== undefined;
+            const shownPath = layer.displayPath || layer.dir;
             return h('tr', { key: layer.dir, style: layer.active ? undefined : styles.disabledRow },
               h(Cell, null,
                 h('span', { style: styles.badge(layer.active ? '#3b82f6' : COLORS.inactive) },
@@ -496,7 +532,7 @@ window.__ModuleLoader__.load({
                 layer.depth === 0 ? h('span', { style: { ...styles.muted, marginLeft: 4 } }, '当前目录') : null,
                 layer.isBoundary ? h('span', { style: { ...styles.muted, marginLeft: 4 } }, '母目录') : null,
               ),
-              h(Cell, { mono: true, title: layer.dir }, shortPath(layer.dir)),
+              h(Cell, { mono: true, title: shownPath }, shortPath(shownPath)),
               h(Cell, null, tags.length === 0
                 ? h('span', { style: styles.muted }, '—')
                 : tags.map((tag) => h('span', { key: tag[0], style: styles.tag(tag[1]) }, tag[0]))),

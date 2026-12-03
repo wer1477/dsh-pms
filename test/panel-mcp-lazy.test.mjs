@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -11,7 +11,7 @@ import { PmsPanelGateway } from '../lib/panel.js'
 
 /** A temporary harness home. */
 function tempHome(t) {
-  const home = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-'))
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-')))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   return home
 }
@@ -122,7 +122,7 @@ test('invalid RPC arguments are rejected before writing', async (t) => {
 
 test('statusAt reports the master switch, row modes and cached/live counts', async (t) => {
   const home = tempHome(t)
-  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-cwd-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-cwd-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, '.git'), { recursive: true })
   mkdirSync(join(cwd, '.dsh'), { recursive: true })
@@ -212,7 +212,7 @@ test('a failed reload is reported but the write stays committed', async (t) => {
 
 test('setDisabled on a profile row writes the policy, reports disabled, and hides its tools', async (t) => {
   const home = tempHome(t)
-  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-profile-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-profile-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, '.git'), { recursive: true })
   const definitions = [
@@ -299,7 +299,7 @@ test('setDisabled on a profile row writes the policy, reports disabled, and hide
 
 test('statusAt reports apply, connection, shadow and fixed-mode state', async (t) => {
   const home = tempHome(t)
-  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-state-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-state-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, '.git'), { recursive: true })
   mkdirSync(join(cwd, '.dsh'), { recursive: true })
@@ -364,7 +364,7 @@ test('statusAt reports apply, connection, shadow and fixed-mode state', async (t
 
 test('every write returns the saved/apply split and the viewed snapshot', async (t) => {
   const home = tempHome(t)
-  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-write-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-write-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, '.git'), { recursive: true })
   const settings = {
@@ -422,7 +422,7 @@ test('every write returns the saved/apply split and the viewed snapshot', async 
 
 test('a failed apply keeps saved=true, reloadError and the returned snapshot', async (t) => {
   const home = tempHome(t)
-  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-apply-fail-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-apply-fail-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, '.git'), { recursive: true })
   const gateway = gatewayFor({
@@ -452,7 +452,7 @@ test('a failed apply keeps saved=true, reloadError and the returned snapshot', a
 
 test('retryApply forces the saved version to apply again and returns a snapshot', async (t) => {
   const home = tempHome(t)
-  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-retry-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-panel-retry-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, '.git'), { recursive: true })
   const calls = []

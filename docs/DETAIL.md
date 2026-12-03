@@ -4,10 +4,11 @@
 
 ## 功能
 
-- **提示词**：只把「项目根之上 → 母目录」的 `AGENTS.md` / `CLAUDE.md` 祖先段注入 system prompt；项目根之内的 `AGENTS.md` / `CLAUDE.md` 由 DSH 自带 `dsh-agent-instructions` 管理。`inherit: false` 只截断 dsh-pms 负责的这段祖先提示词，不影响 `dsh-agent-instructions` 的项目内提示词。
+- **提示词**：只把「项目根之上 → 母目录」的 `AGENTS.md` / `CLAUDE.md` 祖先段注入 system prompt；项目根之内的 `AGENTS.md` / `CLAUDE.md` 由 DSH 自带 `dsh-agent-instructions` 管理。`inherit: false` 只截断 dsh-pms 负责的这段祖先提示词，不影响 `dsh-agent-instructions` 的项目内提示词。提示词段直接从 `buildLayers()` 的生效层链裁出，不再从项目根重算 `maxDepth`；没有 marker 时 DSH 以 cwd 为项目根，dsh-pms 负责 cwd 之上的祖先段。
+- **路径身份**：边界包含判断、marker 查找、父链遍历和层匹配统一使用 `realpath` 规范路径，显示路径只用于看板展示；边界外的链接指向边界内时不会把链接的边界外父目录带入继承。
 - **MCP**：读取 `.dsh/mcp.yml` 链，按近层覆盖合并；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层。
-- **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`order`、`disable`/`enable`；`inherit: false` 在 dsh-pms 负责的范围内同时截断祖先提示词、MCP 与技能（项目根之内的提示词仍由 `dsh-agent-instructions` 管理，不受影响）。
+- **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`instructions.order`、`instructions.disable`、`mcp`/`skills` 的 `disable`/`enable`；`inherit: false` 在 dsh-pms 负责的范围内同时截断祖先提示词、MCP 与技能（项目根之内的提示词仍由 `dsh-agent-instructions` 管理，不受影响）。
 - **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载。
 - **设置页**：「分层配置」section 顶部是母目录配置栏，下面四个 tab（MCP / 技能 / 提示词 / 继承与隔离），每行末尾标出来源层；边界与 `inherit` 可直接在面板修改。
 
@@ -26,6 +27,20 @@ mcpLazyLoading:
 优先级：文件里显式出现的字段 > Cordis `Config` > 内置默认值。`boundary: ""` 会覆盖 profile 里的 `$HOME`，用于关闭 boundary 模式。文件缺失或坏掉时回退到 `Config`；写入会保留未知字段并原子替换。运行中修改该文件，dsh-pms 会重新解析、广播 `pms/config-changed` 并重挂载所有活跃 Agent，无需重启 DSH。
 
 设置页的母目录配置栏走同一个写入路径：`boundary` 可以是具体目录、`$HOME` / `~` / `${HOME}`，或空字符串；非空值展开后必须是**已存在的目录**，否则拒绝保存并提示具体路径。`includeBoundary` 与 `boundary` 一起写入，其他全局字段（如 `mcpLazyLoading`）保持不变。
+
+## 提示词段与排序
+
+dsh-pms 只负责上游 `dsh-agent-instructions` 不加载的那一段：从生效层链中取上游实际未覆盖的层。上游按 DSH 的规则在显示路径上找项目根（最近的 `.git` marker；没有 marker 时就是 cwd），把这条 root→cwd 链规范化成目录身份后，本插件只补它没有覆盖的规范层。正常目录树中这就是「项目根之上」的前缀；符号链接让上游词法链看不到某个规范祖先时，该祖先仍由本插件补齐。因此：
+
+- `maxDepth` 只从 cwd 起算一次，提示词不会超过 MCP / 技能看到的有效链；
+- `includeBoundary: true` 时母目录本身可以作为最远一层进入提示词段，`false` 时排除；
+- 更近层的 `inherit: false` 先把层链裁掉，提示词段自然跟随；
+- 与 MCP / 技能一样使用规范路径身份；边界外的链接不会把边界外目录带进提示词；
+- 提示词候选文件与 DSH 已加载的内置提示词按 `realpath` 文件身份去重：同一物理文件只注入一次，唯一文件不会被误丢。
+
+每层可以声明 `instructions.order`（默认 0）。本插件自有的提示词块按权重升序排列；权重相同（包括全部未声明）时保持「远层 → 近层」的稳定顺序，负数可提前，正数可推后。这个字段只影响本插件祖先段内部的块顺序。`$DSH_HOME/pms.yml` / profile 的 `instructions.order`（默认 100）是另一回事：它是整个 `project:pms-instructions` section 在 DSH 全部 system prompt section 中的位置。顶层 `order` 仍作为兼容别名，二者同时出现时以 `instructions.order` 为准。
+
+渲染器为每个候选文件给出 `included` / `truncated` / `omitted` 状态和 `bytes` / `includedBytes` / `characters` / `includedCharacters`。预算在 UTF-8 字节边界回退到完整码点，不会截断半个中文字符或代理对。看板直接使用这份逐文件结果。
 
 ## MCP 延迟加载
 
@@ -65,7 +80,7 @@ mcpLazyLoading:
 
 ### MCP / 技能 / 提示词
 
-MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。提示词 tab 展示每层命中的 `AGENTS.md`、渲染字节与预算截断状态。
+MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。提示词 tab 展示每层命中的 `AGENTS.md`，并逐文件标出「纳入 / 截断 / 预算省略 / 已禁用 / 重复 / 超过源上限」以及实际写入字节；预算省略的文件不会再显示为已纳入。
 
 ## 状态
 
@@ -85,3 +100,4 @@ MCP 延迟加载在阶段 2 恢复：旧的逐服务器 `mcp__<server>__call` �
 - 母目录不在当前工作目录之上时按 `.git` marker 链计算，配置栏会显示「不在当前目录之上」提示。
 - 技能禁用在 provider 的 `list()` 层过滤，注册表若持有更早的摘要，可能在被禁用后仍短暂可见。
 - 设置页不绑定会话：默认取最近活跃会话的工作目录，或由用户手动指定。
+- 看板展示的显示路径来自用户输入或链接路径；写操作、层匹配与去重使用 `realpath` 规范身份。若链接目标在观察期间改变，下一次读取会重新解析并更新层链。

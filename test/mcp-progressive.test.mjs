@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -128,7 +128,7 @@ function fakeConnector(tools, serverDefinitions) {
 
 /** A temporary harness home. */
 function tempHome(t) {
-  const home = mkdtempSync(join(tmpdir(), 'dsh-pms-lazy-'))
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-lazy-')))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   return home
 }

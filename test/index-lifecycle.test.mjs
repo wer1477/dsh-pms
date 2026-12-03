@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -7,7 +7,7 @@ import { apply } from '../index.js'
 
 /** A temporary workspace with a Git marker and an isolated harness home. */
 function workspace(t) {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-pms-lifecycle-'))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-lifecycle-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const cwd = join(root, 'repo')
   const home = join(root, 'dsh-home')

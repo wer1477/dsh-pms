@@ -139,7 +139,7 @@ test('instructions.disable blanks the runtime text but keeps the panel rows', ()
   })
   assert.equal(collected.rendered.text, '')
   assert.equal(collected.files.length, 1)
-  assert.match(collected.signature, /^1\u0000/)
+  assert.match(collected.signature, /^pms-instructions-v2\n1\n/)
 })
 
 test('a policy-level instructions.disable is honoured without an explicit option', () => {
@@ -153,7 +153,7 @@ test('a policy-level instructions.disable is honoured without an explicit option
   const collected = collectInstructions(SRC, settingsFor(), { probe, parseDocument: JSON.parse })
   assert.equal(collected.files.length, 1)
   assert.equal(collected.rendered.text, '')
-  assert.match(collected.signature, /^1\u0000/)
+  assert.match(collected.signature, /^pms-instructions-v2\n1\n/)
 
   const snapshot = buildLayers(SRC, { ...settingsFor(), probe, parseDocument: JSON.parse })
   const fromLayers = collectInstructions(SRC, settingsFor(), { probe, layers: snapshot.layers })

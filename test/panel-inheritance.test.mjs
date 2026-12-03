@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -10,7 +10,7 @@ import { skillRootsFor } from '../lib/skills.js'
 
 /** A temporary directory removed after the test. */
 function tempDir(t, prefix) {
-  const directory = mkdtempSync(join(tmpdir(), prefix))
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   return directory
 }
@@ -497,4 +497,51 @@ test('setDisabled forces a remount and preserves the rest of the layer policy', 
   const document = parseYaml(readFileSync(policyPath, 'utf8'))
   assert.deepEqual(document.mcp.disable, ['arxiv', 'keep'])
   assert.equal(document.order, 4)
+})
+
+test('the panel reports every prompt file as included, truncated or omitted', async (t) => {
+  const tree = fixture(t)
+  writeFile(join(tree.projects, 'AGENTS.md'), 'A'.repeat(1000))
+  writeFile(join(tree.proj, 'AGENTS.md'), 'B'.repeat(1000))
+  const settings = settingsFor({ dshHome: tree.dshHome })
+  const budget = Math.max(400, 3 * Buffer.byteLength(join(tree.proj, 'AGENTS.md'), 'utf8') + 320)
+  settings.instructions = { enabled: true, maxBytes: budget, maxSourceBytes: 1048576, order: 100 }
+  const gateway = gatewayFor({ settings, env: tree.env })
+  const snapshot = await gateway.statusAt(tree.src)
+
+  assert.equal(snapshot.ok, true)
+  const rows = snapshot.instructions.rows
+  assert.deepEqual(rows.map((row) => row.path), [
+    join(tree.projects, 'AGENTS.md'),
+    join(tree.proj, 'AGENTS.md')
+  ])
+  assert.deepEqual(rows.map((row) => row.status), ['omitted', 'truncated'])
+  assert.deepEqual(rows.map((row) => row.reason), ['budget', 'budget'])
+  assert.equal(rows[0].includedBytes, 0)
+  assert.equal(rows[0].included, false)
+  assert.ok(rows[1].includedBytes > 0)
+  assert.ok(rows[1].includedBytes < rows[1].bytes)
+  assert.equal(rows[1].included, false)
+  assert.equal(snapshot.instructions.truncated, true)
+  assert.equal(snapshot.instructions.omitted, true)
+  assert.deepEqual(snapshot.instructions.counts, { included: 0, truncated: 1, omitted: 1 })
+  assert.ok(snapshot.instructions.renderedBytes <= budget)
+})
+
+test('the panel keeps a budget-omitted prompt file out of the included state', async (t) => {
+  const tree = fixture(t)
+  writeFile(join(tree.projects, 'AGENTS.md'), 'A'.repeat(2000))
+  writeFile(join(tree.proj, 'AGENTS.md'), 'B'.repeat(2000))
+  writeFile(join(tree.src, 'AGENTS.md'), 'SHIPPED')
+  const settings = settingsFor({ dshHome: tree.dshHome })
+  settings.instructions = { enabled: true, maxBytes: 300, maxSourceBytes: 1048576, order: 100 }
+  const gateway = gatewayFor({ settings, env: tree.env })
+  const snapshot = await gateway.statusAt(tree.src)
+  const rows = snapshot.instructions.rows
+  for (const row of rows) {
+    assert.notEqual(row.status, 'included')
+    assert.equal(row.included, false)
+  }
+  assert.equal(snapshot.instructions.counts.included, 0)
+  assert.ok(snapshot.instructions.counts.omitted >= 1)
 })

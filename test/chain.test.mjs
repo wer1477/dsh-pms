@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { expandBoundary, isStrictlyInside, projectChain, projectRootOf, uncoveredDirectories } from '../lib/chain.js'
+import { expandBoundary, isStrictlyInside, projectChain, projectChainEntries, projectRootOf, uncoveredDirectories } from '../lib/chain.js'
 
 /* Build paths with `join` so the same suite runs on POSIX and Windows. The
    directories do not need to exist: the probe answers explicitly and the path
@@ -128,4 +128,38 @@ test('uncoveredDirectories is empty when the project root sits at the boundary',
     probe: probeFrom({ dirs: [join(AI, '.git')] })
   })
   assert.deepEqual(directories, [])
+})
+
+test('uncoveredDirectories without a marker owns the ancestors above cwd', () => {
+  const directories = uncoveredDirectories(join(HOME, 'AI', 'p'), {
+    boundary: '$HOME',
+    env: { HOME },
+    probe: probeFrom()
+  })
+  assert.deepEqual(directories, [join(HOME, 'AI')])
+})
+
+test('cwd equal to the boundary keeps a single chain level', () => {
+  assert.deepEqual(
+    projectChain(HOME, { boundary: '$HOME', env: { HOME }, probe: probeFrom() }),
+    [resolve(HOME)]
+  )
+  assert.deepEqual(
+    projectChain(HOME, { boundary: '$HOME', includeBoundary: true, env: { HOME }, probe: probeFrom() }),
+    [resolve(HOME)]
+  )
+})
+
+test('projectChainEntries keeps a display path for a symlinked cwd', () => {
+  const outside = join(ROOT, 'outside')
+  const link = join(outside, 'link')
+  const probe = probeFrom()
+  const entries = projectChainEntries(link, {
+    boundary: '$HOME',
+    env: { HOME },
+    probe,
+    realpath: (path) => (path === resolve(link) ? resolve(AI) : path)
+  })
+  assert.deepEqual(entries.map((entry) => entry.id), [resolve(AI)])
+  assert.equal(entries.at(-1).displayPath, resolve(link))
 })

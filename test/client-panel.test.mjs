@@ -696,3 +696,67 @@ test('a disabled row shows 已禁用 instead of connection or lazy-shadow text',
   assert.doesNotMatch(text, /未连接/)
   assert.doesNotMatch(text, /按需：工具由 mcp_search 解锁/)
 })
+
+test('the prompt table shows included, truncated and budget-omitted status per file', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  transport.respond(transport.calls[0], snapshot({
+    instructions: {
+      rows: [
+        {
+          path: '/repo/broad/AGENTS.md',
+          displayPath: '/link/broad/AGENTS.md',
+          layer: '/repo/broad',
+          layerDepth: 2,
+          bytes: 400,
+          includedBytes: 0,
+          status: 'omitted',
+          reason: 'budget',
+          included: false,
+        },
+        {
+          path: '/repo/near/AGENTS.md',
+          displayPath: '/repo/near/AGENTS.md',
+          layer: '/repo/near',
+          layerDepth: 1,
+          bytes: 400,
+          includedBytes: 120,
+          status: 'truncated',
+          reason: 'budget',
+          included: false,
+        },
+        {
+          path: '/repo/whole/AGENTS.md',
+          displayPath: '/repo/whole/AGENTS.md',
+          layer: '/repo/whole',
+          layerDepth: 0,
+          bytes: 32,
+          includedBytes: 32,
+          status: 'included',
+          reason: null,
+          included: true,
+        },
+      ],
+      levels: ['/repo/broad', '/repo/near', '/repo/whole'],
+      renderedBytes: 600,
+      truncated: true,
+      omitted: true,
+      counts: { included: 1, truncated: 1, omitted: 1 },
+    },
+  }))
+  await settle(renderer)
+  const tab = buttonByText(renderer.root, '提示词')
+  assert.ok(tab, 'the prompt tab must exist')
+  tab.props.onClick()
+  await settle(renderer)
+
+  const text = textOf(renderer.root)
+  assert.match(text, /本次渲染 600 字节/)
+  assert.match(text, /纳入 1/)
+  assert.match(text, /截断 1/)
+  assert.match(text, /省略 1/)
+  assert.match(text, /120 \/ 400/)
+  assert.match(text, /预算省略/)
+  assert.match(text, /截断/)
+  assert.match(text, /\/link\/broad\/AGENTS\.md/)
+  assert.doesNotMatch(text, /\/repo\/broad\/AGENTS\.md/)
+})

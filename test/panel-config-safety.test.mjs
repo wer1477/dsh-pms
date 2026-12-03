@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -9,7 +9,7 @@ import { PmsPanelGateway } from '../lib/panel.js'
 
 /** A temporary directory removed after the test. */
 function tempDir(t, prefix) {
-  const directory = mkdtempSync(join(tmpdir(), prefix))
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   return directory
 }

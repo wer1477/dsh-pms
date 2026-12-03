@@ -298,14 +298,21 @@ export async function apply(ctx, config = {}) {
       return agent.ctx.plugin(
         createInstructionsMount(settings, {
           layers: snapshot?.layers,
-          disabled: snapshot?.effective.instructions.disable === true,
+          projectRoot: snapshot?.projectRoot,
+          disabled: snapshot === undefined ? undefined : snapshot.effective.instructions.disable === true,
           onDiagnostics: ({ cwd: resolved, directories, files, rendered }) => {
-            trace(`session ${agent.session.id} instructions cwd=${resolved} levels=${directories.length} files=${files.length} bytes=${rendered.text.length}`)
+            trace(`session ${agent.session.id} instructions cwd=${resolved} levels=${directories.length} files=${files.length} bytes=${Buffer.byteLength(rendered.text, 'utf8')}`)
           }
         })
       )
     }
-    if (kind === 'skills') return agent.ctx.plugin(createSkillsMount(settings))
+    if (kind === 'skills') {
+      return agent.ctx.plugin(createSkillsMount(settings, {
+        layers: snapshot?.layers,
+        cwd,
+        disabled: snapshot?.effective.skills.disable
+      }))
+    }
     if (kind !== 'mcp' || snapshot === undefined) return undefined
     const collected = collectMcpServers(snapshot.layers, {
       probe,

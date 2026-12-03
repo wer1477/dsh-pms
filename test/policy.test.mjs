@@ -80,3 +80,34 @@ test('a nearer enable cannot resurrect a farther list entry it never mentions', 
   const { effective } = mergePolicies([far, near])
   assert.deepEqual(effective.skills.disable, ['y'])
 })
+
+test('instructions.order is scoped and top-level order remains a legacy alias', () => {
+  const scoped = parsePolicy({ instructions: { order: 10 } }, { filePath: 'x.yml' })
+  assert.equal(scoped.policy.instructions.order, 10)
+  assert.equal(scoped.policy.order, undefined)
+
+  const legacy = parsePolicy({ order: 4 }, { filePath: 'x.yml' })
+  assert.equal(legacy.policy.order, 4)
+  assert.equal(legacy.policy.instructions.order, 4)
+
+  const both = parsePolicy({ order: 4, instructions: { order: 10 } }, { filePath: 'x.yml' })
+  assert.equal(both.policy.instructions.order, 10)
+  assert.equal(both.warnings.length, 1)
+  assert.match(both.warnings[0], /legacy alias/)
+})
+
+test('a nearer instructions.order overrides a farther one for the panel view', () => {
+  const far = { path: FAR, policy: parsePolicy({ instructions: { order: 3 } }).policy }
+  const near = { path: NEAR, policy: parsePolicy({ instructions: { order: 7, disable: true } }).policy }
+  const { effective } = mergePolicies([far, near])
+  assert.equal(effective.order, 7)
+  assert.equal(effective.instructions.order, 7)
+  assert.equal(effective.instructions.disable, true)
+})
+
+test('a malformed instructions.order warns and keeps the knob unset', () => {
+  const { policy, warnings } = parsePolicy({ instructions: { order: 'high' } }, { filePath: 'x.yml' })
+  assert.equal(policy.instructions.order, undefined)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /instructions\.order/)
+})

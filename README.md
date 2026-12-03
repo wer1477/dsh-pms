@@ -25,6 +25,7 @@
 
 - **目录分层继承**：从母目录（boundary）向下到会话工作目录，每一层都可以放自己的 `AGENTS.md`、`.dsh/mcp.yml`、`.dsh/skills` 和策略文件；近层优先，结果可解释。
 - **提示词**：DSH 自带的 `dsh-agent-instructions` 负责项目根到工作目录这一段（含项目根之内的 `AGENTS.md` / `CLAUDE.md`）；dsh-pms 只补齐「项目根之上 → 母目录」的祖先段，`inherit: false` 也只截断这段由它负责的提示词，两段互不越界。
+- **路径身份**：边界判断、marker 查找和父链遍历统一使用 `realpath` 后的规范路径；符号链接 / junction 不会把链接所在的边界外父目录带进继承。看板仍显示用户实际使用的显示路径。
 - **MCP**：读取 `.dsh/mcp.yml`（以及 `.yaml` / `.json` / `.mcp.json`）链，同名服务器由最近一层整条覆盖；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链；同名技能由最近一层胜出。
 - **隔离**：任意一层的 `.dsh/pms.yml` 写 `inherit: false`，即截断该层之上由 dsh-pms 负责的祖先提示词、MCP 与技能；项目根之内的提示词仍由 DSH 自带的 `dsh-agent-instructions` 管理。
@@ -48,7 +49,7 @@ $HOME                         # 母目录（boundary，可选）
 AGENTS.md                     # 或 CLAUDE.md / AGENTS.local.md / CLAUDE.local.md
 .dsh/
   mcp.yml                     # MCP 服务器
-  pms.yml                     # 本层策略：inherit / order / disable / enable
+  pms.yml                     # 本层策略：inherit / instructions.order / disable / enable
   skills/
     <name>/SKILL.md           # 技能
 ```
@@ -59,6 +60,10 @@ AGENTS.md                     # 或 CLAUDE.md / AGENTS.local.md / CLAUDE.local.m
 | MCP | `.dsh/mcp.yml`、`.dsh/mcp.yaml`、`.dsh/mcp.json`、`.mcp.json` | 同名服务器由近层整条覆盖 |
 | 技能 | `.dsh/skills`、`.agents/skills` | 同名技能由近层覆盖 |
 | 策略 | `.dsh/pms.yml`、`.dsh/pms.yaml`、`.dsh/pms.json` | 逐项近层优先；`disable` 累加，近层 `enable` 可取消 |
+
+提示词段不是另起一次目录遍历，而是直接从上面这条生效层链裁出「上游实际加载之外」的层：上游按显示路径找到的项目根到 `cwd` 链先规范化成目录身份，本插件只补它没有覆盖的层。正常目录树里这就是「项目根之上」的前缀；符号链接使上游的词法链看不到某个规范祖先时，该祖先仍由本插件补齐，不会被误丢。`maxDepth` 只按 `cwd` 应用一次，`includeBoundary`、`inherit: false` 和 MCP / 技能看到的层链完全一致。没有 `.git` marker 时，DSH 把 `cwd` 当作项目根，所以 dsh-pms 负责 `cwd` 之上的祖先提示词，`cwd` 自身的文件仍由 DSH 注入。
+
+路径身份使用 `realpath` 规范路径：边界外目录通过链接指向边界内时，链只包含解析后位于边界内的真实目录，不会把链接所在的边界外父目录带进来；边界内链接指向边界外时，`cwd` 解析后已不在边界内，按 `.git` 链处理。看板展示用户输入的显示路径，写操作和层匹配使用规范身份。
 
 `inherit: false` 出现在哪一层，该层之上由 dsh-pms 负责的祖先提示词、MCP 与技能就都被截断；其中提示词只涉及「项目根之上 → 母目录」的祖先段，项目根之内的 `AGENTS.md` / `CLAUDE.md` 由 DSH 自带 `dsh-agent-instructions` 管理，不受本插件影响。设置页的「继承与隔离」会列出被截断的层，并标明截断点。
 
@@ -146,9 +151,10 @@ skills:
   disable: [legacy-skill]
 instructions:
   disable: false
+  order: 0             # 本层提示词块的排序权重；默认 0
 ```
 
-`order` 可调整本层提示词段的排序权重。未知键会给出警告并被忽略，坏文件不会拖垮整条链。
+`instructions.order` 只作用于**本层提示词块在本插件自有祖先段内部**的先后：按数值升序排列，权重相同（包括全部使用默认 0）时保持当前「远层 → 近层」的稳定顺序；负数可提前，正数可推后。它和 `$DSH_HOME/pms.yml` / profile 里的 `instructions.order`（默认 100）不是一回事：后者是 dsh-pms 整个 system prompt section 在 DSH 全部 section 中的放置位置，不改变本插件内部文件顺序。顶层 `order` 仍作为兼容别名接受，两者同时出现时以 `instructions.order` 为准。未知键会给出警告并被忽略，坏文件不会拖垮整条链。
 
 ### MCP 配置 `.dsh/mcp.yml`
 
@@ -235,14 +241,14 @@ mcpServers:
 |---|---|
 | **MCP** | 查看链上每个服务器、来源层、实时/缓存工具数；切换「延迟 / 常驻」；探测服务器并写入缓存；启用或禁用 |
 | **技能** | 查看每层贡献的技能与来源层；启用或禁用 |
-| **提示词** | 查看每层命中的 `AGENTS.md` / `CLAUDE.md`、渲染字节与预算截断状态 |
+| **提示词** | 查看每层命中的 `AGENTS.md` / `CLAUDE.md`，逐文件显示「纳入 / 截断 / 预算省略」及实际字节 |
 | **继承与隔离** | 从近到远查看完整祖先链；标出隔离点与被截断层；按层「隔离此层 / 恢复继承」；把任意层设为母目录 |
 
 母目录配置栏支持直接编辑路径、保存、设为 `$HOME`、清空回退 `.git` 模式，以及切换 `includeBoundary`。保存前会校验路径存在；写入 `$DSH_HOME/pms.yml` 后立即热重载。所有写操作都会返回新快照，面板无需手动刷新。
 
 ## 跨平台支持
 
-- 路径统一走 `lib/platform.js`：`HOME` / `USERPROFILE` 回退、`DSH_HOME` 展开、Windows 盘符与大小写不敏感比较、`/` 与 `\` 混用、`realpath` 失败时回退到词法比较。
+- 路径统一走 `lib/platform.js`：`HOME` / `USERPROFILE` 回退、`DSH_HOME` 展开、Windows 盘符与大小写不敏感比较、`/` 与 `\` 混用、`realpath` 失败时回退到词法比较；边界、marker 和父链遍历统一使用规范路径，界面保留显示路径。
 - 缓存文件名会过滤 Windows 保留名（`CON`、`NUL`、`COM1` 等）与非法字符。
 - CI 在 `ubuntu-latest`、`macos-latest`、`windows-latest` × Node `22`、`24` 上运行全部测试与打包校验。
 
