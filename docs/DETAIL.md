@@ -7,9 +7,9 @@
 - **提示词**：把 `AGENTS.md` / `CLAUDE.md` 的祖先层（boundary → 上游项目根之上）注入 system prompt；`inherit: false` 同样截断该目录之上由 dsh-pms 负责的提示词段。
 - **MCP**：读取 `.dsh/mcp.yml` 链，按近层覆盖合并；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层。
-- **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`order`、`disable`/`enable`。
+- **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`order`、`disable`/`enable`；`inherit: false` 同时截断该层之上的提示词、MCP 与技能。
 - **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载。
-- **设置页**：「分层配置」section，三个 tab，每行末尾标出来源层。
+- **设置页**：「分层配置」section 顶部是母目录配置栏，下面四个 tab（MCP / 技能 / 提示词 / 继承与隔离），每行末尾标出来源层；边界与 `inherit` 可直接在面板修改。
 
 ## 全局配置
 
@@ -25,6 +25,8 @@ mcpLazyLoading:
 
 优先级：文件里显式出现的字段 > Cordis `Config` > 内置默认值。`boundary: ""` 会覆盖 profile 里的 `$HOME`，用于关闭 boundary 模式。文件缺失或坏掉时回退到 `Config`；写入会保留未知字段并原子替换。运行中修改该文件，dsh-pms 会重新解析、广播 `pms/config-changed` 并重挂载所有活跃 Agent，无需重启 DSH。
 
+设置页的母目录配置栏走同一个写入路径：`boundary` 可以是具体目录、`$HOME` / `~` / `${HOME}`，或空字符串；非空值展开后必须是**已存在的目录**，否则拒绝保存并提示具体路径。`includeBoundary` 与 `boundary` 一起写入，其他全局字段（如 `mcpLazyLoading`）保持不变。
+
 ## MCP 延迟加载
 
 总开关默认为开。开启时：
@@ -39,7 +41,31 @@ mcpLazyLoading:
 
 ## 设置页
 
-「设置 → 分层配置」有三个 tab（MCP / 技能 / 提示词），每行末尾标出来源层（`L2 · ~/AI/projects`）。顶部可以输入任意目录查看它的分层结果，不给就用最近活跃会话的工作目录。MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。
+「设置 → 分层配置」顶部可以输入任意目录查看它的分层结果，不给就用最近活跃会话的工作目录。下面是母目录配置栏与四个 tab（MCP / 技能 / 提示词 / 继承与隔离），每行末尾标出来源层（`L2 · ~/AI/projects`）。
+
+### 母目录配置栏
+
+- 输入框可直接编辑路径，按「保存」或回车写入 `$DSH_HOME/pms.yml`；
+- 「设为 `$HOME`」「清空（.git 模式）」是同一写入的快捷方式；
+- 「包含母目录本身（`includeBoundary`）」复选框立即写回当前 `boundary`；
+- 右侧展示生效模式（母目录模式 / `.git` 模式）、展开后的绝对路径和配置来源（`$DSH_HOME/pms.yml` / 插件配置 / 内置默认）；
+- 非空路径必须展开为已存在目录，否则显示错误且不写盘；保存成功后面板直接用返回的新快照刷新，无需手动刷新。
+
+对应 RPC `setBoundary({ boundary, includeBoundary, cwdChoice? })`：写盘、更新内存设置、`reload()`，返回 `{ ok, path, snapshot }`；热重载失败只记 `reloadError`，写盘仍保留。
+
+### 继承与隔离
+
+从近到远展示**完整祖先链**：`L0` 是当前目录，往上依次是祖先与母目录（`includeBoundary` 为 true 时母目录本身也在链上）。
+
+- 每层显示：层级徽标、目录、命中的配置标签（`提示词` / `MCP` / `技能` / `pms.yml`）、状态（`生效` / `隔离点` / `已截断`）；
+- 被更近层 `inherit: false` 截断的上层仍然列出，但整体灰显并标「已截断」，不再参与三类配置合并；
+- 行内「隔离此层 / 恢复继承」调用 `setLayerInherit({ dir, inherit, cwdChoice? })`：读取该层已有的 `.dsh/pms.yml`（或 `.yaml` / `.json`），只增删 `inherit` 键，完整保留 `mcp` / `skills` / `instructions` / `order` 等字段；被截断层禁用该按钮；
+- 行内「设为母目录」调用 `setBoundary`，已是母目录的行显示禁用的「当前母目录」；
+- 两个写操作都返回新快照并即时热重载，无需重启。
+
+### MCP / 技能 / 提示词
+
+MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。提示词 tab 展示每层命中的 `AGENTS.md`、渲染字节与预算截断状态。
 
 ## 状态
 
@@ -47,10 +73,15 @@ mcpLazyLoading:
 
 MCP 延迟加载在阶段 2 恢复：旧的逐服务器 `mcp__<server>__call` 网关不保留；只保留一个 `mcp_search` + `when` 条件注册。项目级按需连接，profile 级只做 agent-scope 遮蔽与克隆，连接生命周期仍归官方 `mcp-client`。历史实现见分支 `archive/mcp-progressive-loading`。
 
+阶段 3 补齐看板侧管理：母目录配置栏、继承与隔离 tab、`setBoundary` / `setLayerInherit` 两个写盘 RPC。技能链改为复用 `buildLayers()` 的生效层，`inherit: false` 由此对提示词、MCP、技能三类一致生效。
+
 ## 已知限制
 
 - profile 中官方 `mcp-client` 行的连接生命周期仍归 harness；延迟模式只遮蔽继承的工具并克隆定义，`eagerServers` 中的行保持常驻。
 - 面板不能探测 profile 行：那些行的配置还带未求值的 `!!js` 表达式，面板不重复实现 loader 的求值；工具数来自实时注册表与缓存。
-- 面板除启用/禁用开关外只读，不支持新增或编辑服务器与技能。
+- 面板可改边界的 `boundary` / `includeBoundary` 与每层 `inherit`，但仍不支持新增或编辑服务器、技能与提示词内容。
+- `setBoundary` 只接受已存在的目录；想先配置一个尚未创建的母目录，需要先创建目录或在 `$DSH_HOME/pms.yml` 里手写。
+- 被截断层上的「隔离 / 恢复」按钮禁用：更近的隔离先决定结果，直接改该层不会生效；需要先恢复近层。
+- 母目录不在当前工作目录之上时按 `.git` marker 链计算，配置栏会显示「不在当前目录之上」提示。
 - 技能禁用在 provider 的 `list()` 层过滤，注册表若持有更早的摘要，可能在被禁用后仍短暂可见。
 - 设置页不绑定会话：默认取最近活跃会话的工作目录，或由用户手动指定。

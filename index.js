@@ -317,12 +317,22 @@ export async function apply(ctx, config = {}) {
      configuration, notify listeners and remount every live Agent. Remounts are
      serialized per Agent, so a burst of file events cannot interleave. */
   let reloading = Promise.resolve()
-  const reload = () => {
+  /**
+   * Recompute the global configuration and remount live Agents when needed.
+   *
+   * `options.force` is used by a layer-policy write: `.dsh/pms.yml` does not
+   * change `$DSH_HOME/pms.yml`, so an "unchanged global config" check would
+   * skip the remount that makes the new `inherit` value visible to the adapters.
+   *
+   * @param options - `{ force }` to remount even without a global change.
+   * @returns A promise settling after the reload attempt.
+   */
+  const reload = (options = {}) => {
     reloading = reloading
       .then(() => {
         const next = resolveEffectiveConfig(config)
         for (const warning of next.warnings ?? []) ctx.logger.warn(`dsh-pms: ${warning}`)
-        if (sameEffectiveConfig(settings.globalConfig, next)) return
+        if (options?.force !== true && sameEffectiveConfig(settings.globalConfig, next)) return
         settings.boundary = next.boundary
         settings.includeBoundary = next.includeBoundary
         settings.mcpLazyLoading = next.mcpLazyLoading
@@ -354,7 +364,7 @@ export async function apply(ctx, config = {}) {
   ctx.plugin(PmsPanelGateway, {
     settings,
     parseDocument,
-    onConfigChanged: () => reload()
+    onConfigChanged: (options) => reload(options)
   })
 
   ctx.effect(() => () => {

@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
       inactive: '#6b7280',
       warn: '#eab308',
       error: '#ef4444',
+      skill: '#a78bfa',
+      policy: '#f59e0b',
     };
 
     const styles = {
@@ -86,6 +88,30 @@ window.__ModuleLoader__.load({
       disabledRow: { opacity: 0.45 },
       muted: { opacity: 0.7, fontSize: 12 },
       warnings: { marginTop: 12, fontSize: 12, color: COLORS.warn },
+      boundaryBox: {
+        marginTop: 10,
+        padding: '10px 12px',
+        border: '1px solid var(--dsw-alias-border-subtle, #8884)',
+        borderRadius: 8,
+        background: 'var(--dsw-alias-bg-subtle, #8881)',
+      },
+      boundaryTitle: { fontSize: 12, fontWeight: 600, marginBottom: 8, opacity: 0.85 },
+      boundaryRow: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+      grow: { flex: '1 1 260px', minWidth: 200 },
+      check: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 },
+      notice: { marginTop: 6, fontSize: 12 },
+      tag: (color) => ({
+        display: 'inline-block',
+        padding: '0 5px',
+        marginRight: 4,
+        borderRadius: 4,
+        border: `1px solid ${color}`,
+        color,
+        fontSize: 10.5,
+        whiteSpace: 'nowrap',
+      }),
+      actions: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+      hint: { marginBottom: 8, fontSize: 12, opacity: 0.7 },
     };
 
     /** Stable id for one RPC frame. */
@@ -117,7 +143,13 @@ window.__ModuleLoader__.load({
       if (!full || full.rpcId !== rpcId) throw new Error('rpcId 校验失败');
       const result = full.result;
       if (result && result.ok === false) throw new Error(result.error || '远端返回失败');
-      if (result && result.ok === true && Object.prototype.hasOwnProperty.call(result, 'value')) return result.value;
+      if (result && result.ok === true && Object.prototype.hasOwnProperty.call(result, 'value')) {
+        const value = result.value;
+        /* The gateway wraps every successful call as `{ ok: true, value }`; an
+           application-level failure travels inside that value. */
+        if (value && value.ok === false) throw new Error(value.error || '远端返回失败');
+        return value;
+      }
       return result;
     }
 
@@ -307,6 +339,166 @@ window.__ModuleLoader__.load({
       ));
     }
 
+    /** Human-readable source of the effective boundary. */
+    function boundarySourceText(boundary) {
+      if (!boundary) return '未知';
+      if (boundary.source === 'global') return '$DSH_HOME/pms.yml';
+      if (boundary.source === 'plugin') return '插件配置';
+      return '内置默认';
+    }
+
+    /**
+     * The boundary editor above the tabs.
+     *
+     * Saving writes `$DSH_HOME/pms.yml` through the host remote and uses the
+     * returned snapshot, so the chain/tab below updates in the same render.
+     */
+    function BoundaryBar(props) {
+      const boundary = props.boundary || {};
+      const [input, setInput] = React.useState(typeof boundary.raw === 'string' ? boundary.raw : '');
+      const [feedback, setFeedback] = React.useState(null);
+      React.useEffect(() => {
+        setInput(typeof boundary.raw === 'string' ? boundary.raw : '');
+      }, [boundary.raw]);
+      const busy = typeof props.busy === 'string' && (props.busy === '__boundary__' || props.busy.startsWith('boundary:'));
+      const include = boundary.includeBoundary === true;
+      const apply = (nextBoundary, nextInclude) => {
+        setFeedback({ kind: 'muted', text: '保存中…' });
+        return Promise.resolve()
+          .then(() => props.onApply(nextBoundary, nextInclude))
+          .then((result) => {
+            if (result && result.reloadError) {
+              setFeedback({ kind: 'error', text: `已保存，但热重载失败：${result.reloadError}` });
+            } else {
+              setFeedback({ kind: 'ok', text: '已保存并热重载' });
+            }
+          })
+          .catch((error) => setFeedback({ kind: 'error', text: String((error && error.message) || error) }));
+      };
+      const modeText = boundary.mode === 'boundary' ? '母目录模式' : '.git 模式';
+      const resolved = boundary.path ? `解析：${boundary.path}` : '解析：—';
+      const outside = boundary.mode === 'marker' && typeof boundary.raw === 'string' && boundary.raw.length > 0
+        ? '配置的母目录不在当前目录之上，本次按 .git 链计算。'
+        : '';
+      const feedbackColor = !feedback ? undefined
+        : feedback.kind === 'error' ? COLORS.error
+          : feedback.kind === 'ok' ? COLORS.active
+            : COLORS.inactive;
+      return h('div', { style: styles.boundaryBox },
+        h('div', { style: styles.boundaryTitle }, '母目录配置'),
+        h('div', { style: styles.boundaryRow },
+          h('input', {
+            style: { ...styles.input, ...styles.grow },
+            value: input,
+            placeholder: '输入目录，或 $HOME / ~；留空使用 .git 模式',
+            disabled: busy,
+            onChange: (event) => setInput(event.target.value),
+            onKeyDown: (event) => { if (event.key === 'Enter' && !busy) apply(input.trim(), include); },
+          }),
+          h('button', { style: { ...styles.button, fontWeight: 600 }, disabled: busy, onClick: () => apply(input.trim(), include) }, busy ? '保存中…' : '保存'),
+          h('button', { style: styles.button, disabled: busy, onClick: () => { setInput('$HOME'); apply('$HOME', include); } }, '设为 $HOME'),
+          h('button', { style: styles.button, disabled: busy, onClick: () => { setInput(''); apply('', include); } }, '清空（.git 模式）'),
+        ),
+        h('div', { style: { ...styles.boundaryRow, marginTop: 8 } },
+          h('label', { style: styles.check },
+            h('input', {
+              type: 'checkbox',
+              checked: include,
+              disabled: busy,
+              onChange: (event) => apply(typeof boundary.raw === 'string' ? boundary.raw : input.trim(), event.target.checked),
+            }),
+            '包含母目录本身（includeBoundary）'),
+          h('span', { style: styles.muted }, `模式：${modeText} · ${resolved} · 来源：${boundarySourceText(boundary)}`),
+        ),
+        outside ? h('div', { style: styles.muted }, outside) : null,
+        feedback ? h('div', { style: { ...styles.notice, color: feedbackColor } }, feedback.text) : null,
+      );
+    }
+
+    /** Tags for the configuration kinds one level actually contributed. */
+    function configTags(config) {
+      const tags = [];
+      if (!config) return tags;
+      if (config.instructions) tags.push(['提示词', '#3b82f6']);
+      if (config.mcp) tags.push(['MCP', COLORS.active]);
+      if (config.skills) tags.push(['技能', COLORS.skill]);
+      if (config.policy) tags.push(['pms.yml', COLORS.policy]);
+      return tags;
+    }
+
+    /** One chain row's merge state. */
+    function layerState(layer) {
+      if (layer.cutOff) return { text: '已截断', color: COLORS.inactive };
+      if (layer.isolated) return { text: '隔离点', color: COLORS.warn };
+      return { text: '生效', color: COLORS.active };
+    }
+
+    /**
+     * The full ancestor chain, near to far, with the cutoff made visible.
+     *
+     * A cutoff row stays in the list (greyed) so it is obvious which directories
+     * a nearer `inherit: false` is hiding; the layer that declares the cutoff
+     * remains an active row.
+     */
+    function InheritanceTable(props) {
+      const rows = props.rows || [];
+      if (rows.length === 0) return h('div', { style: styles.muted }, '这个目录没有可展示的祖先链。');
+      return h('div', null,
+        h('div', { style: styles.hint }, '从近到远排列：L0 是当前目录。被更近层隔离截断的上层灰显并标注「已截断」，不再参与 MCP、技能与提示词合并。'),
+        h('table', { style: styles.table },
+          h('thead', null, h('tr', null,
+            h('th', { style: styles.th }, '层'),
+            h('th', { style: styles.th }, '目录'),
+            h('th', { style: styles.th }, '命中配置'),
+            h('th', { style: styles.th }, '状态'),
+            h('th', { style: styles.th }, '操作'),
+          )),
+          h('tbody', null, rows.map((layer) => {
+            const state = layerState(layer);
+            const tags = configTags(layer.config);
+            const anyBusy = typeof props.busy === 'string';
+            const inheritBusy = props.busy === `inherit:${layer.dir}`;
+            const boundaryBusy = props.busy === `boundary:${layer.dir}`;
+            return h('tr', { key: layer.dir, style: layer.active ? undefined : styles.disabledRow },
+              h(Cell, null,
+                h('span', { style: styles.badge(layer.active ? '#3b82f6' : COLORS.inactive) },
+                  layer.depth === null || layer.depth === undefined ? '—' : `L${layer.depth}`),
+                layer.depth === 0 ? h('span', { style: { ...styles.muted, marginLeft: 4 } }, '当前目录') : null,
+                layer.isBoundary ? h('span', { style: { ...styles.muted, marginLeft: 4 } }, '母目录') : null,
+              ),
+              h(Cell, { mono: true, title: layer.dir }, shortPath(layer.dir)),
+              h(Cell, null, tags.length === 0
+                ? h('span', { style: styles.muted }, '—')
+                : tags.map((tag) => h('span', { key: tag[0], style: styles.tag(tag[1]) }, tag[0]))),
+              h(Cell, null, h('span', { style: { color: state.color } }, state.text)),
+              h(Cell, null, h('div', { style: styles.actions },
+                h('button', {
+                  style: {
+                    ...styles.button,
+                    borderColor: layer.isolated ? COLORS.active : COLORS.warn,
+                    color: layer.isolated ? COLORS.active : COLORS.warn,
+                  },
+                  disabled: anyBusy || !layer.active,
+                  title: layer.active
+                    ? (layer.isolated ? '移除该层的 inherit: false，恢复向上继承' : '在该层写入 inherit: false，截断更上层')
+                    : '该层已被更近的隔离截断，需先恢复近层才能影响结果',
+                  onClick: () => props.onInherit(layer, !layer.isolated),
+                }, inheritBusy ? '处理中…' : layer.isolated ? '恢复继承' : '隔离此层'),
+                layer.isBoundary
+                  ? h('span', { style: styles.badge(COLORS.inactive) }, '当前母目录')
+                  : h('button', {
+                      style: styles.button,
+                      disabled: anyBusy,
+                      title: '把这一层写成全局母目录',
+                      onClick: () => props.onSetBoundary(layer),
+                    }, boundaryBusy ? '设置中…' : '设为母目录'),
+              )),
+            );
+          })),
+        ),
+      );
+    }
+
     function PmsPanel() {
       const [state, setState] = React.useState({ phase: 'idle', data: null, error: null });
       const [tab, setTab] = React.useState('mcp');
@@ -326,6 +518,59 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         load('');
       }, [load]);
+
+      /**
+       * Adopt a write RPC's returned snapshot.
+       *
+       * The remote already rebuilt the chain after its reload, so reusing it
+       * avoids a second round-trip and a frame with stale boundary state. A
+       * reload failure is shown as a warning; the write itself stays committed.
+       */
+      const adoptResult = React.useCallback((result, scope) => {
+        const next = result && result.snapshot;
+        const reloadError = result && result.reloadError;
+        if (next && next.ok) {
+          setState({
+            phase: 'ready',
+            data: next,
+            error: reloadError ? `热重载失败：${reloadError}（写入已保存）` : null,
+          });
+        } else {
+          load(scope && scope.requested === 'manual' ? scope.cwd : '');
+        }
+        return result;
+      }, [load]);
+
+      const applyBoundary = React.useCallback((boundary, includeBoundary, busyKey) => {
+        const scope = state.data && state.data.scope;
+        const args = { boundary, includeBoundary };
+        if (scope && scope.requested === 'manual') args.cwdChoice = scope.cwd;
+        setBusy(busyKey || '__boundary__');
+        return Promise.resolve()
+          .then(() => callRemote('setBoundary', args))
+          .then((result) => adoptResult(result, scope))
+          .finally(() => setBusy(null));
+      }, [state.data, adoptResult]);
+
+      const setInherit = React.useCallback((layer, inherit) => {
+        const scope = state.data && state.data.scope;
+        const args = { dir: layer.dir, inherit };
+        if (scope && scope.requested === 'manual') args.cwdChoice = scope.cwd;
+        setBusy(`inherit:${layer.dir}`);
+        Promise.resolve()
+          .then(() => callRemote('setLayerInherit', args))
+          .then((result) => adoptResult(result, scope))
+          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
+          .finally(() => setBusy(null));
+      }, [state.data, adoptResult]);
+
+      const setBoundaryTo = React.useCallback((layer) => {
+        const include = state.data && state.data.boundary
+          ? state.data.boundary.includeBoundary === true
+          : false;
+        return applyBoundary(layer.dir, include, `boundary:${layer.dir}`)
+          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })));
+      }, [state.data, applyBoundary]);
 
       const probeRow = React.useCallback((row) => {
         const scope = state.data && state.data.scope;
@@ -372,6 +617,7 @@ window.__ModuleLoader__.load({
         { id: 'mcp', label: data ? `MCP (${(data.mcp || []).length})` : 'MCP' },
         { id: 'skills', label: data ? `技能 (${(data.skills || []).length})` : '技能' },
         { id: 'instructions', label: '提示词' },
+        { id: 'inheritance', label: data ? `继承与隔离 (${(data.inheritanceChain || []).length})` : '继承与隔离' },
       ];
 
       return h('div', { style: styles.root },
@@ -394,7 +640,10 @@ window.__ModuleLoader__.load({
               `当前视图：${data.scope.cwd}${data.scope.boundary ? `（边界 ${data.scope.boundary}）` : '（未配置边界）'}`,
               data.scope.requested === 'manual' ? ' · 手动指定' : ' · 跟随最近会话')
           : null,
-        state.error ? h('div', { style: { color: COLORS.error, marginTop: 8 } }, `读取失败：${state.error}`) : null,
+        data && data.boundary
+          ? h(BoundaryBar, { boundary: data.boundary, busy, onApply: applyBoundary })
+          : null,
+        state.error ? h('div', { style: { color: COLORS.error, marginTop: 8 } }, `操作失败：${state.error}`) : null,
         state.phase === 'loading' ? h('div', { style: { ...styles.muted, marginTop: 10 } }, '正在读取分层配置…') : null,
         data
           ? h('div', null,
@@ -414,6 +663,12 @@ window.__ModuleLoader__.load({
               }) : null,
               tab === 'skills' ? h(SkillTable, { rows: data.skills, busy, onToggle: (row, disabled) => toggle('skills', row, disabled) }) : null,
               tab === 'instructions' ? h(InstructionTable, { data: data.instructions }) : null,
+              tab === 'inheritance' ? h(InheritanceTable, {
+                rows: data.inheritanceChain,
+                busy,
+                onInherit: setInherit,
+                onSetBoundary: setBoundaryTo,
+              }) : null,
               data.warnings && data.warnings.length
                 ? h('div', { style: styles.warnings }, data.warnings.map((warning, index) => h('div', { key: index }, `· ${warning}`)))
                 : null,
