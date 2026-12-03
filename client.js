@@ -100,6 +100,15 @@ window.__ModuleLoader__.load({
       grow: { flex: '1 1 260px', minWidth: 200 },
       check: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 },
       notice: { marginTop: 6, fontSize: 12 },
+      skillSource: {
+        marginBottom: 8,
+        padding: '8px 10px',
+        border: '1px solid var(--dsw-alias-border-subtle, #8884)',
+        borderRadius: 8,
+        background: 'var(--dsw-alias-bg-subtle, #8881)',
+        fontSize: 12,
+        lineHeight: 1.5,
+      },
       tag: (color) => ({
         display: 'inline-block',
         padding: '0 5px',
@@ -348,32 +357,68 @@ window.__ModuleLoader__.load({
       ));
     }
 
+    function SkillDiscoveryNote(props) {
+      const discovery = props.discovery;
+      if (!discovery) return null;
+      const live = discovery.mode === 'live';
+      const complete = discovery.complete;
+      const details = [];
+      if (live) {
+        details.push(`会话 ${discovery.sessionId || '—'} 的 Agent 作用域`);
+      } else {
+        details.push('仅扫描 dsh-pms 层链，不代表当前会话实际可调用技能；其他提供器的技能不会显示');
+      }
+      if (discovery.cwd) details.push(`cwd ${discovery.cwd}`);
+      if (complete === false) {
+        details.push(live
+          ? '部分技能根未完成检查；注册表会保留可用结果并在下一次请求重试'
+          : '部分技能根未完成检查；已保留其余可用结果');
+      }
+      if (discovery.error) details.push(`读取失败：${discovery.error}`);
+      return h('div', {
+        style: styles.skillSource,
+        'data-skill-discovery': discovery.mode,
+      },
+        h('div', { style: { color: live ? COLORS.active : COLORS.warn, fontWeight: 600 } },
+          live ? '技能来源：活跃 Agent 注册表（live）' : '技能来源：手动目录扫描预览'),
+        h('div', { style: styles.muted }, details.join(' · ')),
+      );
+    }
+
     function SkillTable(props) {
       const rows = props.rows || [];
       const busy = props.busy && typeof props.busy === 'object' ? props.busy : {};
-      if (rows.length === 0) return h('div', { style: styles.muted }, '这个目录链没有可用的技能。');
-      return h(
-        'table',
-        { style: styles.table },
-        h('thead', null, h('tr', null,
-          h('th', { style: styles.th }, '技能'),
-          h('th', { style: styles.th }, '层级'),
-          h('th', { style: styles.th }, '来源'),
-          h('th', { style: styles.th }, '可调用'),
-          h('th', { style: styles.th }, '开关'),
-        )),
-        h('tbody', null, rows.map((row) => h(Row, { key: row.name },
-          h(Cell, null, h('div', null, row.name), row.description ? h('div', { style: styles.muted }, row.description) : null),
-          h(Cell, null, layerBadge(row.layer, row.layerDepth)),
-          h(Cell, { mono: true }, row.source || '—'),
-          h(Cell, null, row.modelInvocable === false ? (row.userInvocable === false ? '关闭' : '仅用户') : '可用'),
-          h(Cell, null, h(Toggle, {
-            disabled: row.disabled,
-            busy: busy[`skills:${row.name}`] !== undefined,
-            onClick: () => props.onToggle(row, !row.disabled),
-          })),
-        ))),
-      );
+      const table = rows.length === 0
+        ? h('div', { style: styles.muted }, props.discovery && props.discovery.mode === 'preview'
+          ? '这个目录的 dsh-pms 层链没有可用的技能。'
+          : '这个目录链没有可用的技能。')
+        : h(
+          'table',
+          { style: styles.table },
+          h('thead', null, h('tr', null,
+            h('th', { style: styles.th }, '技能'),
+            h('th', { style: styles.th }, '层级'),
+            h('th', { style: styles.th }, '来源'),
+            h('th', { style: styles.th }, '可调用'),
+            h('th', { style: styles.th }, '开关'),
+          )),
+          h('tbody', null, rows.map((row) => h(Row, { key: row.name },
+            h(Cell, null,
+              h('div', null, row.name),
+              row.description ? h('div', { style: styles.muted }, row.description) : null,
+              row.discovery === 'preview' ? h('div', { style: styles.muted }, '预览扫描') : null),
+            h(Cell, null, layerBadge(row.layer, row.layerDepth)),
+            h(Cell, { mono: true }, row.source || '—',
+              row.provider && row.provider !== row.source ? h('div', { style: styles.muted }, row.provider) : null),
+            h(Cell, null, row.modelInvocable === false ? (row.userInvocable === false ? '关闭' : '仅用户') : '可用'),
+            h(Cell, null, h(Toggle, {
+              disabled: row.disabled,
+              busy: busy[`skills:${row.name}`] !== undefined,
+              onClick: () => props.onToggle(row, !row.disabled),
+            })),
+          ))),
+        );
+      return h('div', null, h(SkillDiscoveryNote, { discovery: props.discovery }), table);
     }
 
     function InstructionTable(props) {
@@ -844,7 +889,9 @@ window.__ModuleLoader__.load({
       const data = state.data;
       const tabs = [
         { id: 'mcp', label: data ? `MCP (${(data.mcp || []).length})` : 'MCP' },
-        { id: 'skills', label: data ? `技能 (${(data.skills || []).length})` : '技能' },
+        { id: 'skills', label: data
+          ? `技能 (${(data.skills || []).length})${data.skillDiscovery?.mode === 'preview' ? ' · 预览' : ''}`
+          : '技能' },
         { id: 'instructions', label: '提示词' },
         { id: 'inheritance', label: data ? `继承与隔离 (${(data.inheritanceChain || []).length})` : '继承与隔离' },
       ];
@@ -906,7 +953,12 @@ window.__ModuleLoader__.load({
                 onSetLazy: setLazyLoading,
                 onSetEager: setServerEager,
               }) : null,
-              tab === 'skills' ? h(SkillTable, { rows: data.skills, busy, onToggle: (row, disabled) => toggle('skills', row, disabled) }) : null,
+              tab === 'skills' ? h(SkillTable, {
+                rows: data.skills,
+                discovery: data.skillDiscovery,
+                busy,
+                onToggle: (row, disabled) => toggle('skills', row, disabled),
+              }) : null,
               tab === 'instructions' ? h(InstructionTable, { data: data.instructions }) : null,
               tab === 'inheritance' ? h(InheritanceTable, {
                 rows: data.inheritanceChain,

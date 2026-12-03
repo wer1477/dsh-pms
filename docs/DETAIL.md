@@ -7,7 +7,7 @@
 - **提示词**：只把「项目根之上 → 母目录」的 `AGENTS.md` / `CLAUDE.md` 祖先段注入 system prompt；项目根之内的 `AGENTS.md` / `CLAUDE.md` 由 DSH 自带 `dsh-agent-instructions` 管理。`inherit: false` 只截断 dsh-pms 负责的这段祖先提示词，不影响 `dsh-agent-instructions` 的项目内提示词。提示词段直接从 `buildLayers()` 的生效层链裁出，不再从项目根重算 `maxDepth`；没有 marker 时 DSH 以 cwd 为项目根，dsh-pms 负责 cwd 之上的祖先段。
 - **路径身份**：边界包含判断、marker 查找、父链遍历和层匹配统一使用 `realpath` 规范路径，显示路径只用于看板展示；边界外的链接指向边界内时不会把链接的边界外父目录带入继承。
 - **MCP**：读取 `.dsh/mcp.yml` 链，按近层覆盖合并；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
-- **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层。
+- **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层；排序步长按每层配置根数动态计算，任意数量自定义根都保持近层优先。`skills.disable` 按名称作用于整个会话技能目录，禁用项不会从默认来源回退。
 - **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`instructions.order`、`instructions.disable`、`mcp`/`skills` 的 `disable`/`enable`；`inherit: false` 在 dsh-pms 负责的范围内同时截断祖先提示词、MCP 与技能（项目根之内的提示词仍由 `dsh-agent-instructions` 管理，不受影响）。
 - **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载。
 - **设置页**：「分层配置」section 顶部是母目录配置栏，下面四个 tab（MCP / 技能 / 提示词 / 继承与隔离），每行末尾标出来源层；边界与 `inherit` 可直接在面板修改。
@@ -41,6 +41,43 @@ dsh-pms 只负责上游 `dsh-agent-instructions` 不加载的那一段：从生�
 每层可以声明 `instructions.order`（默认 0）。本插件自有的提示词块按权重升序排列；权重相同（包括全部未声明）时保持「远层 → 近层」的稳定顺序，负数可提前，正数可推后。这个字段只影响本插件祖先段内部的块顺序。`$DSH_HOME/pms.yml` / profile 的 `instructions.order`（默认 100）是另一回事：它是整个 `project:pms-instructions` section 在 DSH 全部 system prompt section 中的位置。顶层 `order` 仍作为兼容别名，二者同时出现时以 `instructions.order` 为准。
 
 渲染器为每个候选文件给出 `included` / `truncated` / `omitted` 状态和 `bytes` / `includedBytes` / `characters` / `includedCharacters`。预算在 UTF-8 字节边界回退到完整码点，不会截断半个中文字符或代理对。看板直接使用这份逐文件结果。
+
+## 技能发现与来源
+
+### 根排序
+
+每层贡献 `skillDirs` 中的目录（默认 `.dsh/skills`、`.agents/skills`）。排序权重为：
+
+```text
+step = max(1, skillDirs.length + 1)
+rank = 100 + (chain.length - 1 - levelIndex) * step + order
+```
+
+`chain` 按「边界侧 → cwd」排列，越低 rank 越优先；`step` 比每层根数多一个空位，因此 3、4、5 个及以上自定义根时相邻层也不会打平。同层内 `order` 就是 `skillDirs` 的声明顺序。
+
+### 两种提供器协议
+
+上游 `FileSystemSkillProvider.list()` 可能返回：
+
+- `SkillCandidate[]`：完整发现；
+- `{ candidates, complete: false }`：至少一个技能根读取失败或 watcher 未就绪，`complete` 提示注册表不要缓存并在下次重试。
+
+`ProjectSkillProvider.list()` 使用 `filterSkillObservation()` 只过滤 `candidates`，数组仍返回数组，对象原样保留 `complete` 与其他字段。禁用名单不再永久缓存：有文档解析器时每次发现都从当前生效层重算，策略文件改动、`inherit` 或 `enable` 会在提供器下一次 `list()` 生效。
+
+### 禁用作用范围
+
+`skills.disable` 按名称作用于当前会话的技能目录，而不只是 PMS 链候选。除主提供器过滤外，同一 Agent scope 还注册最低优先级的 `filesystem-pms-policy` 候选：
+
+- `rank = Number.MIN_SAFE_INTEGER`，同名合并时必定获胜；
+- `invocation.modelInvocable = userInvocable = false`；
+- `get()` 返回 `undefined`。
+
+因此默认文件系统提供器、用户目录、bundled 或其他分层 provider 里的同名技能也无法在被禁用后成为可调用项。注册表仍会在列表中看到这个不可调用候选；`skill` 工具按 `isModelInvocable` 过滤，看板则按生效禁用名单补回可重新启用的行。
+
+### 看板来源
+
+- **live**：面板显示的目录对应活跃 Agent 时，用 `effectiveWorkingDirectory` 精确匹配 Agent，再以 `{ cwd, scope: agent }` 调用真实 `ctx.skills.snapshot()`；快照带 `skillDiscovery.mode: 'live'`、会话 ID、`complete` 与错误信息。
+- **preview**：手动输入没有活跃会话的目录时，不借用最近会话的 scope；面板用 `watch: false` 的临时 `ProjectSkillProvider` 只读扫描该目录的 PMS 生效层链，快照带 `skillDiscovery.mode: 'preview'`、`source: 'directory-scan'` 和“不代表当前会话”的明确说明。
 
 ## MCP 延迟加载
 
@@ -80,7 +117,7 @@ dsh-pms 只负责上游 `dsh-agent-instructions` 不加载的那一段：从生�
 
 ### MCP / 技能 / 提示词
 
-MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。提示词 tab 展示每层命中的 `AGENTS.md`，并逐文件标出「纳入 / 截断 / 预算省略 / 已禁用 / 重复 / 超过源上限」以及实际写入字节；预算省略的文件不会再显示为已纳入。
+MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。技能 tab 顶部按结果来源显示来源条：活跃目录标「活跃 Agent 注册表（live）」并带会话 ID，手动目录标「手动目录扫描预览」并明确只扫描 dsh-pms 层链；`complete: false` 同时提示发现不完整。提示词 tab 展示每层命中的 `AGENTS.md`，并逐文件标出「纳入 / 截断 / 预算省略 / 已禁用 / 重复 / 超过源上限」以及实际写入字节；预算省略的文件不会再显示为已纳入。
 
 ## 状态
 
@@ -98,6 +135,6 @@ MCP 延迟加载在阶段 2 恢复：旧的逐服务器 `mcp__<server>__call` �
 - `setBoundary` 只接受已存在的目录；想先配置一个尚未创建的母目录，需要先创建目录或在 `$DSH_HOME/pms.yml` 里手写。
 - 被截断层上的「隔离 / 恢复」按钮禁用：更近的隔离先决定结果，直接改该层不会生效；需要先恢复近层。
 - 母目录不在当前工作目录之上时按 `.git` marker 链计算，配置栏会显示「不在当前目录之上」提示。
-- 技能禁用在 provider 的 `list()` 层过滤，注册表若持有更早的摘要，可能在被禁用后仍短暂可见。
-- 设置页不绑定会话：默认取最近活跃会话的工作目录，或由用户手动指定。
+- 技能禁用会在 provider 的下一次发现或重挂载时更新摘要；即使注册表仍持有更早的目录缓存，`ProjectSkillProvider.get()` 也会按当前策略拒绝已禁用的正文，不会继续加载。看板写策略会强制重挂载技能，外部直接编辑某层 `.dsh/pms.yml` 没有独立的目录监听器。
+- 设置页不绑定会话：默认取最近活跃会话的工作目录；手动目录只做 PMS 层链预览，其他提供器的会话级技能不会出现，技能 tab 会明确标注这一来源差异。
 - 看板展示的显示路径来自用户输入或链接路径；写操作、层匹配与去重使用 `realpath` 规范身份。若链接目标在观察期间改变，下一次读取会重新解析并更新层链。

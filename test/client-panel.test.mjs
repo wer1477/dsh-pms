@@ -863,3 +863,78 @@ test('a failed probe keeps the cached count but still shows the failure state', 
   const probe = find(renderer.root, (node) => node.props?.['data-action'] === 'probe')
   assert.ok(probe, 'a preserved failure can be retried')
 })
+
+test('the skills tab labels live registry results and the session scope', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  const liveSkill = {
+    name: 'alpha',
+    description: 'live skill',
+    source: 'project-dsh',
+    provider: 'filesystem-pms',
+    path: '/repo/.dsh/skills/alpha/SKILL.md',
+    layer: '/repo',
+    layerDepth: 0,
+    modelInvocable: true,
+    userInvocable: true,
+    disabled: false,
+    discovery: 'live',
+  }
+  transport.respond(transport.calls[0], snapshot({
+    skills: [liveSkill],
+    skillDiscovery: {
+      mode: 'live',
+      source: 'agent-registry',
+      live: true,
+      cwd: '/repo',
+      scope: 'agent',
+      sessionId: 'session-1',
+      complete: true,
+      error: null,
+    },
+  }))
+  await settle(renderer)
+
+  const tab = buttonByText(renderer.root, '技能 (1)')
+  assert.ok(tab, 'the skills tab shows the live row count')
+  tab.props.onClick()
+  await settle(renderer)
+
+  const note = find(renderer.root, (node) => node.props?.['data-skill-discovery'] === 'live')
+  assert.ok(note)
+  assert.match(textOf(note), /活跃 Agent 注册表/)
+  assert.match(textOf(note), /session-1/)
+  assert.match(textOf(note), /\/repo/)
+  const row = find(renderer.root, (node) => node.type === 'tr' && textOf(node).includes('alpha'))
+  assert.ok(row)
+  assert.match(textOf(row), /filesystem-pms/)
+})
+
+test('the skills tab clearly marks a manual directory preview', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  transport.respond(transport.calls[0], snapshot({
+    scope: { cwd: '/manual', boundary: null, requested: 'manual' },
+    skills: [],
+    skillDiscovery: {
+      mode: 'preview',
+      source: 'directory-scan',
+      live: false,
+      cwd: '/manual',
+      scope: null,
+      sessionId: null,
+      complete: true,
+      error: null,
+    },
+  }))
+  await settle(renderer)
+
+  const tab = buttonByText(renderer.root, '技能 (0) · 预览')
+  assert.ok(tab, 'the tab must label a preview')
+  tab.props.onClick()
+  await settle(renderer)
+
+  const note = find(renderer.root, (node) => node.props?.['data-skill-discovery'] === 'preview')
+  assert.ok(note)
+  assert.match(textOf(note), /手动目录扫描预览/)
+  assert.match(textOf(note), /不代表当前会话实际可调用技能/)
+  assert.match(textOf(renderer.root), /dsh-pms 层链没有可用的技能/)
+})
