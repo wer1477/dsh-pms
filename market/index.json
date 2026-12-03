@@ -83,6 +83,18 @@
       },
       "versions": [
         {
+          "version": "0.2.1",
+          "publishTimestamp": 1796337113,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/wer1477/dsh-pms.git",
+            "commit": "683c913a3619bb1780d93a4cf7d3397d7c961703"
+          },
+          "engines": {
+            "dsh": "^0.2.2-rc.3"
+          }
+        },
+        {
           "version": "0.2.0",
           "publishTimestamp": 1796294641,
           "source": {
