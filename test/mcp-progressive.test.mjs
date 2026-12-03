@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { DISCLOSURE_RECORD, createDisclosureStore } from '../lib/mcp-disclosure.js'
+import { DISCLOSURE_RECORD, createDisclosureStore, disclosurePayload } from '../lib/mcp-disclosure.js'
 import { createProgressiveMount } from '../lib/mcp-progressive.js'
-import { readCatalog, recordFromProbe, writeCatalog } from '../lib/mcp-catalog.js'
+import { catalogPath, legacyCatalogPath, readCatalog, recordFromProbe, writeCatalog } from '../lib/mcp-catalog.js'
 import { createMcpDiagnostics } from '../lib/mcp-diagnostics.js'
+import { serverIdentityOf } from '../lib/mcp-identity.js'
 
 /** A fake tool registry with global, hidden-scope and agent-scope views. */
 function fakeTools(globalDefinitions = []) {
@@ -171,17 +172,23 @@ function mount(t, options) {
   return { tools, connector, eager, disclosure, plugin, ctx }
 }
 
-/** Seed one cached catalog. */
-function seedCatalog(home, serverName, toolNames) {
-  writeCatalog(home, recordFromProbe(serverName, { kind: 'stdio' }, { ok: true, toolNames }))
+/** The cache identity of one test server. */
+function identityFor(server, kind = 'project') {
+  return serverIdentityOf(server, kind)
+}
+
+/** Seed one cached catalog for the exact server definition a mount receives. */
+function seedCatalog(home, server, toolNames) {
+  writeCatalog(home, recordFromProbe(identityFor(server), { kind: 'stdio' }, { ok: true, toolNames }))
 }
 
 test('a lazy project server is not connected until a search asks for it', async (t) => {
   const home = tempHome(t)
-  seedCatalog(home, 'arxiv', ['search_papers', 'download_paper'])
+  const server = { serverName: 'arxiv', sourcePath: '/repo/.dsh/mcp.yml', config: { description: 'Search arXiv papers' } }
+  seedCatalog(home, server, ['search_papers', 'download_paper'])
   const { tools, connector, eager, plugin } = mount(t, {
     dshHome: home,
-    servers: [{ serverName: 'arxiv', sourcePath: '/repo/.dsh/mcp.yml', config: { description: 'Search arXiv papers' } }],
+    servers: [server],
     remote: {
       arxiv: [
         definition('mcp__arxiv__search_papers', 'Search papers by keyword'),
@@ -207,7 +214,7 @@ test('a lazy project server is not connected until a search asks for it', async 
   const hidden = [...tools.hidden.values()][0]
   assert.equal(granted.definition.execute, hidden.get('mcp__arxiv__download_paper').execute)
 
-  const cached = readCatalog(home, 'arxiv')
+  const cached = readCatalog(home, identityFor(server))
   assert.equal(cached.ok, true)
   assert.deepEqual(cached.toolNames, ['download_paper', 'search_papers'])
   await plugin.ready
@@ -215,9 +222,10 @@ test('a lazy project server is not connected until a search asks for it', async 
 
 test('a cache-less server is indexed by name/description and refreshed after the on-demand connect', async (t) => {
   const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: { description: 'Search arXiv papers' } }
   const { tools, connector } = mount(t, {
     dshHome: home,
-    servers: [{ serverName: 'arxiv', config: { description: 'Search arXiv papers' } }],
+    servers: [server],
     remote: {
       arxiv: [
         definition('mcp__arxiv__search_papers', 'Search papers by keyword'),
@@ -225,22 +233,23 @@ test('a cache-less server is indexed by name/description and refreshed after the
       ]
     }
   })
-  assert.equal(readCatalog(home, 'arxiv'), undefined)
+  assert.equal(readCatalog(home, identityFor(server)), undefined)
   const search = tools.registration('mcp_search')
   assert.match(search.definition.description, /tools unknown/)
 
   const result = await search.definition.execute({ query: 'papers' })
   assert.deepEqual(connector.connects, ['arxiv'])
   assert.deepEqual(result.granted, ['mcp__arxiv__search_papers'])
-  assert.equal(readCatalog(home, 'arxiv').tools.length, 2)
+  assert.equal(readCatalog(home, identityFor(server)).tools.length, 2)
 })
 
 test('the server argument loads a whole server and only connects once', async (t) => {
   const home = tempHome(t)
-  seedCatalog(home, 'arxiv', ['search_papers', 'download_paper'])
+  const server = { serverName: 'arxiv', config: {} }
+  seedCatalog(home, server, ['search_papers', 'download_paper'])
   const { tools, connector } = mount(t, {
     dshHome: home,
-    servers: [{ serverName: 'arxiv', config: {} }],
+    servers: [server],
     remote: {
       arxiv: [
         definition('mcp__arxiv__search_papers'),
@@ -253,9 +262,66 @@ test('the server argument loads a whole server and only connects once', async (t
   const second = await search.definition.execute({ query: 'select:arxiv' })
   assert.equal(first.mode, 'server')
   assert.deepEqual([...first.granted].sort(), ['mcp__arxiv__download_paper', 'mcp__arxiv__search_papers'])
+  for (const name of first.granted) {
+    const granted = tools.registration(name)
+    assert.ok(granted, `a group load must keep ${name} registered`)
+    assert.equal(granted.when(), true)
+  }
   assert.equal(second.mode, 'server')
   assert.deepEqual(second.granted, [])
   assert.deepEqual(connector.connects, ['arxiv'])
+})
+
+test('a select: list with several tools keeps every clone registered', async (t) => {
+  const home = tempHome(t)
+  const arxiv = { serverName: 'arxiv', config: {} }
+  const { tools } = mount(t, {
+    dshHome: home,
+    servers: [arxiv],
+    remote: {
+      arxiv: [
+        definition('mcp__arxiv__search_papers'),
+        definition('mcp__arxiv__download_paper')
+      ]
+    }
+  })
+  const search = tools.registration('mcp_search')
+  const result = await search.definition.execute({
+    query: 'select:mcp__arxiv__search_papers,mcp__arxiv__download_paper'
+  })
+  assert.deepEqual(result.granted, ['mcp__arxiv__search_papers', 'mcp__arxiv__download_paper'])
+  for (const name of result.granted) {
+    const granted = tools.registration(name)
+    assert.ok(granted, `${name} must be registered after the batch`)
+    assert.equal(granted.when(), true)
+  }
+})
+
+test('a keyword search that spans two servers keeps every clone registered', async (t) => {
+  const home = tempHome(t)
+  const arxiv = { serverName: 'arxiv', sourcePath: '/repo/.dsh/mcp.yml', config: { description: 'Search papers' } }
+  seedCatalog(home, arxiv, ['search_papers'])
+  const exa = definition('mcp__exa__web_search_exa', 'Search the web')
+  const { tools } = mount(t, {
+    dshHome: home,
+    servers: [arxiv],
+    remote: {
+      arxiv: [
+        definition('mcp__arxiv__search_papers', 'Search papers'),
+        definition('mcp__arxiv__download_paper', 'Download a paper')
+      ]
+    },
+    globals: [exa],
+    globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }]
+  })
+  const result = await tools.registration('mcp_search').definition.execute({ query: 'search' })
+  assert.deepEqual(
+    [...result.granted].sort(),
+    ['mcp__arxiv__search_papers', 'mcp__exa__web_search_exa']
+  )
+  for (const name of result.granted) {
+    assert.ok(tools.registration(name), `${name} must stay registered across servers`)
+  }
 })
 
 test('a lazy profile server is denied and cloned with when gating; execution delegates', async (t) => {
@@ -293,12 +359,13 @@ test('an eager profile server is not denied and gets no clone', async (t) => {
 
 test('a policy-disabled profile server is denied and left out of the index', async (t) => {
   const home = tempHome(t)
-  seedCatalog(home, 'arxiv', ['search_papers'])
+  const arxiv = { serverName: 'arxiv', config: { description: 'Papers' } }
+  seedCatalog(home, arxiv, ['search_papers'])
   const exa = definition('mcp__exa__web_search_exa')
   const { tools } = mount(t, {
     dshHome: home,
     disabled: ['exa'],
-    servers: [{ serverName: 'arxiv', config: { description: 'Papers' } }],
+    servers: [arxiv],
     remote: { arxiv: [definition('mcp__arxiv__search_papers')] },
     globals: [exa],
     globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }]
@@ -332,12 +399,13 @@ test('a disabled profile server stays hidden even when listed eager', (t) => {
 
 test('the eager list keeps one project server resident while another stays lazy', async (t) => {
   const home = tempHome(t)
-  seedCatalog(home, 'arxiv', ['search_papers'])
+  const arxiv = { serverName: 'arxiv', config: { description: 'Papers' } }
+  seedCatalog(home, arxiv, ['search_papers'])
   const { tools, connector, eager } = mount(t, {
     dshHome: home,
     eagerServers: ['local'],
     servers: [
-      { serverName: 'arxiv', config: { description: 'Papers' } },
+      arxiv,
       { serverName: 'local', config: { serverName: 'local', transport: 'stdio', command: 'node' } }
     ],
     remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
@@ -361,15 +429,23 @@ test('an eager project server mounts immediately when the master switch is off',
 
 test('a restored session reconnects its disclosed project server and grants the tool', async (t) => {
   const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: {} }
   const events = [{
     type: DISCLOSURE_RECORD,
     ignorable: true,
-    data: { version: 1, tools: ['mcp__arxiv__search_papers'] }
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__arxiv__search_papers',
+        serverName: 'arxiv',
+        serverIdentity: identityFor(server).identity
+      }]
+    }
   }]
   const { tools, connector, plugin } = mount(t, {
     dshHome: home,
     session: fakeSession('resumed', events),
-    servers: [{ serverName: 'arxiv', config: {} }],
+    servers: [server],
     remote: {
       arxiv: [
         definition('mcp__arxiv__search_papers'),
@@ -394,22 +470,30 @@ test('a restored project connection failure is traced without credentials', asyn
     },
     dispose() {}
   }
+  const server = {
+    serverName: 'remote',
+    config: {
+      serverName: 'remote',
+      transport: 'streamable-http',
+      url: `https://user:${secret}@host.example/mcp?key=${secret}`,
+      headers: { Authorization: `Bearer ${secret}` }
+    }
+  }
   const events = [{
     type: DISCLOSURE_RECORD,
     ignorable: true,
-    data: { version: 1, tools: ['mcp__remote__search'] }
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__remote__search',
+        serverName: 'remote',
+        serverIdentity: identityFor(server).identity
+      }]
+    }
   }]
   const { plugin } = mount(t, {
     session: fakeSession('resumed', events),
-    servers: [{
-      serverName: 'remote',
-      config: {
-        serverName: 'remote',
-        transport: 'streamable-http',
-        url: `https://user:${secret}@host.example/mcp?key=${secret}`,
-        headers: { Authorization: `Bearer ${secret}` }
-      }
-    }],
+    servers: [server],
     connector: failing,
     trace: (message) => traces.push(message)
   })
@@ -422,15 +506,23 @@ test('a restored project connection failure is traced without credentials', asyn
 
 test('a restored global tool is granted synchronously without a connection', async (t) => {
   const original = definition('mcp__exa__web_search_exa')
+  const row = { serverName: 'exa', sourcePath: 'profile:mcp-exa' }
   const events = [{
     type: DISCLOSURE_RECORD,
     ignorable: true,
-    data: { version: 1, tools: ['mcp__exa__web_search_exa'] }
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__exa__web_search_exa',
+        serverName: 'exa',
+        serverIdentity: identityFor(row, 'global').identity
+      }]
+    }
   }]
   const { tools, connector, plugin } = mount(t, {
     session: fakeSession('resumed-global', events),
     globals: [original],
-    globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }]
+    globalsRows: [row]
   })
   await plugin.ready
   assert.deepEqual(connector.connects, [])
@@ -548,12 +640,13 @@ test('overlapping profile namespaces keep both health check tools and deny only 
 
 test('a project foo does not deny or hide the lazy project foo__bar tools', async (t) => {
   const home = tempHome(t)
-  seedCatalog(home, 'foo__bar', ['beta'])
+  const bar = { serverName: 'foo__bar', config: { serverName: 'foo__bar', description: 'bar server' } }
+  seedCatalog(home, bar, ['beta'])
   const { tools, connector } = mount(t, {
     dshHome: home,
     servers: [
       { serverName: 'foo', config: { serverName: 'foo', description: 'foo server' } },
-      { serverName: 'foo__bar', config: { serverName: 'foo__bar', description: 'bar server' } }
+      bar
     ],
     remote: {
       foo: [definition('mcp__foo__alpha')],
@@ -658,6 +751,7 @@ test('a connect that rejects after the Agent exits does not backfill diagnostics
 
 test('a connect that succeeds after disposal writes no catalog and grants nothing', async (t) => {
   const home = tempHome(t)
+  const server = { serverName: 'local', config: { serverName: 'local' } }
   let resolveConnect
   const connector = {
     connected: () => undefined,
@@ -667,7 +761,7 @@ test('a connect that succeeds after disposal writes no catalog and grants nothin
   const { tools, ctx, plugin } = mount(t, {
     dshHome: home,
     connector,
-    servers: [{ serverName: 'local', config: { serverName: 'local' } }]
+    servers: [server]
   })
   const search = tools.registration('mcp_search')
   const pending = search.definition.execute({ server: 'local' })
@@ -675,6 +769,453 @@ test('a connect that succeeds after disposal writes no catalog and grants nothin
   resolveConnect({ scopeKey: Symbol('late'), dispose() {} })
   await pending
   await plugin.ready
-  assert.equal(readCatalog(home, 'local'), undefined)
+  assert.equal(readCatalog(home, identityFor(server)), undefined)
   assert.equal(tools.registration('mcp__local__anything'), undefined)
+})
+
+
+/** One v2 disclosure event for a project tool. */
+function attestedEvent(server, toolName) {
+  return {
+    type: DISCLOSURE_RECORD,
+    ignorable: true,
+    data: {
+      version: 2,
+      tools: [{ toolName, serverName: server.serverName, serverIdentity: identityFor(server).identity }]
+    }
+  }
+}
+
+test('a replaced same-named project server is never connected or restored from an old disclosure', async (t) => {
+  const home = tempHome(t)
+  const oldServer = {
+    serverName: 'arxiv',
+    sourcePath: '/repo-a/.dsh/mcp.yml',
+    config: { serverName: 'arxiv', command: 'old-server' }
+  }
+  const newServer = {
+    serverName: 'arxiv',
+    sourcePath: '/repo-b/.dsh/mcp.yml',
+    config: { serverName: 'arxiv', command: 'new-server' }
+  }
+  const { tools, connector, disclosure, plugin } = mount(t, {
+    dshHome: home,
+    session: fakeSession('replaced', [attestedEvent(oldServer, 'mcp__arxiv__search_papers')]),
+    servers: [newServer],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  await plugin.ready
+  assert.deepEqual(connector.connects, [])
+  assert.equal(tools.registration('mcp__arxiv__search_papers'), undefined)
+  assert.deepEqual(disclosure.list('replaced'), [], 'the stale identity record is removed')
+})
+
+test('a v1 disclosure is readable but never reconnects or grants', async (t) => {
+  const home = tempHome(t)
+  const traces = []
+  const server = { serverName: 'arxiv', config: {} }
+  const { tools, connector, disclosure, plugin } = mount(t, {
+    dshHome: home,
+    session: fakeSession('legacy', [{
+      type: DISCLOSURE_RECORD,
+      ignorable: true,
+      data: { version: 1, tools: ['mcp__arxiv__search_papers'] }
+    }]),
+    servers: [server],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] },
+    trace: (message) => traces.push(message)
+  })
+  await plugin.ready
+  assert.deepEqual(connector.connects, [])
+  assert.equal(tools.registration('mcp__arxiv__search_papers'), undefined)
+  assert.deepEqual(disclosure.list('legacy'), [])
+  assert.match(traces.join('\n'), /legacy disclosed MCP tool/)
+})
+
+test('a session that switches directories revokes the old source grant and does not auto-connect the new one', async (t) => {
+  const home = tempHome(t)
+  const disclosure = createDisclosureStore()
+  const oldServer = {
+    serverName: 'arxiv',
+    sourcePath: '/repo-a/.dsh/mcp.yml',
+    config: { serverName: 'arxiv', command: 'old-server' }
+  }
+  const newServer = {
+    serverName: 'arxiv',
+    sourcePath: '/repo-b/.dsh/mcp.yml',
+    config: { serverName: 'arxiv', command: 'new-server' }
+  }
+  const first = mount(t, {
+    dshHome: home,
+    disclosure,
+    session: fakeSession('moving'),
+    servers: [oldServer],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  const firstSearch = first.tools.registration('mcp_search').definition.execute({ server: 'arxiv' })
+  const clicked = await firstSearch
+  assert.deepEqual(clicked.granted, ['mcp__arxiv__search_papers'])
+  assert.equal(disclosure.list('moving').length, 1)
+  first.ctx.dispose()
+  assert.equal(first.tools.registration('mcp__arxiv__search_papers'), undefined, 'disposing the old mount revokes its clone')
+
+  const second = mount(t, {
+    dshHome: home,
+    disclosure,
+    session: fakeSession('moving'),
+    servers: [newServer],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  await second.plugin.ready
+  assert.deepEqual(second.connector.connects, [])
+  assert.equal(second.tools.registration('mcp__arxiv__search_papers'), undefined)
+  assert.deepEqual(disclosure.list('moving'), [])
+})
+
+test('a semantically identical re-mount restores the disclosed project tool', async (t) => {
+  const home = tempHome(t)
+  const disclosure = createDisclosureStore()
+  const server = {
+    serverName: 'arxiv',
+    sourcePath: '/repo/.dsh/mcp.yml',
+    config: { serverName: 'arxiv', command: 'same-server', args: ['server.js'] }
+  }
+  const first = mount(t, {
+    dshHome: home,
+    disclosure,
+    session: fakeSession('same'),
+    servers: [server],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  await first.tools.registration('mcp_search').definition.execute({ server: 'arxiv' })
+  first.ctx.dispose()
+
+  const second = mount(t, {
+    dshHome: home,
+    disclosure,
+    session: fakeSession('same'),
+    servers: [{ ...server, config: { args: ['server.js'], command: 'same-server', serverName: 'arxiv', description: 'renamed presentation only' } }],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  await second.plugin.ready
+  assert.deepEqual(second.connector.connects, ['arxiv'])
+  assert.equal(second.tools.registration('mcp__arxiv__search_papers').when(), true)
+})
+
+test('a corrupt cache is treated as absent and the server still connects on demand', async (t) => {
+  const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: { description: 'Search arXiv papers' } }
+  mkdirSync(join(home, 'cache', 'dsh-pms', 'catalog'), { recursive: true })
+  writeFileSync(catalogPath(home, identityFor(server)), '{"broken":', 'utf8')
+  const { tools, connector } = mount(t, {
+    dshHome: home,
+    servers: [server],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers', 'Search papers')] }
+  })
+  assert.equal(readCatalog(home, identityFor(server)), undefined)
+  assert.match(tools.registration('mcp_search').definition.description, /tools unknown/)
+  const result = await tools.registration('mcp_search').definition.execute({ query: 'papers' })
+  assert.deepEqual(connector.connects, ['arxiv'])
+  assert.deepEqual(result.granted, ['mcp__arxiv__search_papers'])
+})
+
+test('the old serverName-only cache is not trusted and never supplies tools', async (t) => {
+  const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: { description: 'Search arXiv papers' } }
+  mkdirSync(join(home, 'cache', 'dsh-pms', 'catalog'), { recursive: true })
+  writeFileSync(legacyCatalogPath(home, 'arxiv'), JSON.stringify({
+    version: 2,
+    serverName: 'arxiv',
+    ok: true,
+    tools: [{ name: 'legacy_tool', description: '', paramKeys: [] }],
+    toolNames: ['legacy_tool']
+  }), 'utf8')
+  const { tools } = mount(t, {
+    dshHome: home,
+    servers: [server],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  assert.equal(readCatalog(home, identityFor(server)), undefined)
+  assert.doesNotMatch(tools.registration('mcp_search').definition.description, /legacy_tool/)
+})
+
+test('a stale cache still searches and is refreshed by the on-demand connection', async (t) => {
+  const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: { description: 'Search arXiv papers' } }
+  const record = recordFromProbe(identityFor(server), { kind: 'stdio' }, {
+    ok: true,
+    toolNames: ['search_papers', 'download_paper']
+  })
+  record.fetchedAt = '2020-01-01T00:00:00.000Z'
+  writeCatalog(home, record)
+  const before = readCatalog(home, identityFor(server))
+  assert.equal(before.stale, true)
+  const { tools, connector } = mount(t, {
+    dshHome: home,
+    servers: [server],
+    remote: {
+      arxiv: [
+        definition('mcp__arxiv__search_papers', 'Search papers'),
+        definition('mcp__arxiv__download_paper', 'Download a paper')
+      ]
+    }
+  })
+  assert.match(tools.registration('mcp_search').definition.description, /search_papers/)
+  const result = await tools.registration('mcp_search').definition.execute({ query: 'search' })
+  assert.deepEqual(connector.connects, ['arxiv'])
+  assert.deepEqual(result.granted, ['mcp__arxiv__search_papers'])
+  const after = readCatalog(home, identityFor(server))
+  assert.equal(after.stale, false)
+  assert.notEqual(after.fetchedAt, before.fetchedAt)
+})
+
+test('a failed probe keeps the last successful directory visible and is cleared by a connection', async (t) => {
+  const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: { description: 'Search arXiv papers' } }
+  const identity = identityFor(server)
+  writeCatalog(home, recordFromProbe(identity, { kind: 'stdio' }, {
+    ok: true,
+    toolNames: ['search_papers']
+  }))
+  const success = readCatalog(home, identity)
+  writeCatalog(home, recordFromProbe(identity, { kind: 'stdio' }, {
+    ok: false,
+    stage: 'connect',
+    message: 'temporary outage'
+  }, success))
+  const failed = readCatalog(home, identity)
+  assert.deepEqual(failed.toolNames, ['search_papers'])
+  assert.equal(failed.probeStatus, 'failed')
+
+  const { tools } = mount(t, {
+    dshHome: home,
+    servers: [server],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers', 'Search papers')] }
+  })
+  const inventory = await tools.registration('mcp_search').definition.execute({ query: '*' })
+  const row = inventory.servers.find((entry) => entry.server === 'arxiv')
+  assert.match(row.error, /temporary outage/)
+  assert.deepEqual(row.knownTools, ['search_papers'])
+
+  await tools.registration('mcp_search').definition.execute({ server: 'arxiv' })
+  const recovered = readCatalog(home, identity)
+  assert.equal(recovered.probeStatus, 'ok')
+  assert.equal(recovered.lastProbeError, null)
+})
+
+test('catalog files and disclosure payloads never contain connection credentials', async (t) => {
+  const home = tempHome(t)
+  const secret = 'FAKE_PROGRESSIVE_SECRET_456789'
+  const server = {
+    serverName: 'remote',
+    sourcePath: '/repo/.dsh/mcp.yml',
+    config: {
+      serverName: 'remote',
+      transport: 'streamable-http',
+      url: `https://user:${secret}@host.example/mcp?key=${secret}`,
+      headers: { Authorization: `Bearer ${secret}` },
+      env: { TOKEN: secret }
+    }
+  }
+  const { tools, disclosure } = mount(t, {
+    dshHome: home,
+    session: fakeSession('secrets'),
+    servers: [server],
+    remote: { remote: [definition('mcp__remote__search', 'Search')] }
+  })
+  await tools.registration('mcp_search').definition.execute({ server: 'remote' })
+  const cache = readFileSync(catalogPath(home, identityFor(server)), 'utf8')
+  assert.equal(cache.includes(secret), false)
+  assert.equal(cache.includes('host.example'), false)
+  const payload = JSON.stringify(disclosurePayload(disclosure.entries('secrets')))
+  assert.equal(payload.includes(secret), false)
+  assert.equal(payload.includes('host.example'), false)
+  assert.match(payload, /mcp__remote__search/)
+})
+
+test('a replaced profile row with the same entry id does not restore the old tool', async (t) => {
+  const oldRow = {
+    serverName: 'exa',
+    sourcePath: 'profile:mcp-exa',
+    config: { serverName: 'exa', command: 'old-profile-server' }
+  }
+  const newRow = {
+    serverName: 'exa',
+    sourcePath: 'profile:mcp-exa',
+    config: { serverName: 'exa', command: 'new-profile-server' }
+  }
+  const original = definition('mcp__exa__web_search_exa')
+  const events = [{
+    type: DISCLOSURE_RECORD,
+    ignorable: true,
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__exa__web_search_exa',
+        serverName: 'exa',
+        serverIdentity: identityFor(oldRow, 'global').identity
+      }]
+    }
+  }]
+  const { tools, disclosure, plugin } = mount(t, {
+    session: fakeSession('profile-replaced', events),
+    globals: [original],
+    globalsRows: [newRow]
+  })
+  await plugin.ready
+  assert.equal(tools.registration('mcp__exa__web_search_exa'), undefined)
+  assert.deepEqual(disclosure.list('profile-replaced'), [])
+})
+
+test('a profile row with the same config hash restores after a semantic re-mount', async (t) => {
+  const row = {
+    serverName: 'exa',
+    sourcePath: 'profile:mcp-exa',
+    config: { serverName: 'exa', command: 'profile-server', args: ['one'] }
+  }
+  const original = definition('mcp__exa__web_search_exa')
+  const events = [{
+    type: DISCLOSURE_RECORD,
+    ignorable: true,
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__exa__web_search_exa',
+        serverName: 'exa',
+        serverIdentity: identityFor(row, 'global').identity
+      }]
+    }
+  }]
+  const { tools, plugin } = mount(t, {
+    session: fakeSession('profile-same', events),
+    globals: [original],
+    globalsRows: [{ ...row, config: { args: ['one'], command: 'profile-server', serverName: 'exa', description: 'presentation only' } }]
+  })
+  await plugin.ready
+  const granted = tools.registration('mcp__exa__web_search_exa')
+  assert.equal(granted.when(), true)
+  assert.equal(granted.definition.execute, original.execute)
+})
+
+test('a disclosure whose recorded server name disagrees with the owner is not restored', async (t) => {
+  const home = tempHome(t)
+  const server = { serverName: 'arxiv', config: {} }
+  const events = [{
+    type: DISCLOSURE_RECORD,
+    ignorable: true,
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__arxiv__search_papers',
+        serverName: 'other',
+        serverIdentity: identityFor(server).identity
+      }]
+    }
+  }]
+  const { tools, connector, disclosure, plugin } = mount(t, {
+    dshHome: home,
+    session: fakeSession('wrong-server', events),
+    servers: [server],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
+  })
+  await plugin.ready
+  assert.deepEqual(connector.connects, [])
+  assert.equal(tools.registration('mcp__arxiv__search_papers'), undefined)
+  assert.equal(
+    disclosure.identityOf('wrong-server', 'mcp__arxiv__search_papers'),
+    identityFor(server).identity,
+    'the record stays readable but is never granted for a different server name'
+  )
+})
+
+test('a cold full name resolves to the shorter overlapping namespace when it owns the tool', async (t) => {
+  const home = tempHome(t)
+  const { tools, connector } = mount(t, {
+    dshHome: home,
+    servers: [
+      { serverName: 'foo', config: { serverName: 'foo', description: 'foo' } },
+      { serverName: 'foo__bar', config: { serverName: 'foo__bar', description: 'nested' } }
+    ],
+    remote: {
+      foo: [definition('mcp__foo__bar__beta', 'nested raw name')],
+      foo__bar: [definition('mcp__foo__bar__other', 'different tool')]
+    }
+  })
+  const result = await tools.registration('mcp_search').definition.execute({ query: 'mcp__foo__bar__beta' })
+  assert.deepEqual(connector.connects, ['foo__bar', 'foo'])
+  assert.deepEqual(result.granted, ['mcp__foo__bar__beta'])
+  assert.equal(tools.registration('mcp__foo__bar__beta').when(), true)
+})
+
+test('two workspaces with the same server name keep separate catalogs and never borrow tools', async (t) => {
+  const home = tempHome(t)
+  const firstServer = {
+    serverName: 'remote',
+    sourcePath: '/repo-a/.dsh/mcp.yml',
+    config: { serverName: 'remote', command: 'a-server' }
+  }
+  const secondServer = {
+    serverName: 'remote',
+    sourcePath: '/repo-b/.dsh/mcp.yml',
+    config: { serverName: 'remote', command: 'b-server' }
+  }
+  const first = mount(t, {
+    dshHome: home,
+    servers: [firstServer],
+    remote: { remote: [definition('mcp__remote__a_tool')] }
+  })
+  await first.tools.registration('mcp_search').definition.execute({ server: 'remote' })
+  assert.deepEqual(readCatalog(home, identityFor(firstServer)).toolNames, ['a_tool'])
+  assert.equal(readCatalog(home, identityFor(secondServer)), undefined)
+
+  const second = mount(t, {
+    dshHome: home,
+    servers: [secondServer],
+    remote: { remote: [definition('mcp__remote__b_tool')] }
+  })
+  assert.doesNotMatch(second.tools.registration('mcp_search').definition.description, /a_tool/)
+  await second.tools.registration('mcp_search').definition.execute({ server: 'remote' })
+  assert.deepEqual(readCatalog(home, identityFor(firstServer)).toolNames, ['a_tool'])
+  assert.deepEqual(readCatalog(home, identityFor(secondServer)).toolNames, ['b_tool'])
+})
+
+test('a profile loader expression that resolves to a new environment value does not restore the old disclosure', async (t) => {
+  const name = 'PMS_PROGRESSIVE_PROFILE_ENV'
+  const previous = process.env[name]
+  t.after(() => {
+    if (previous === undefined) delete process.env[name]
+    else process.env[name] = previous
+  })
+  const row = {
+    serverName: 'exa',
+    sourcePath: 'profile:mcp-exa',
+    config: {
+      serverName: 'exa',
+      url: { __jsExpr: `process.env.${name}` }
+    }
+  }
+  process.env[name] = 'https://old.example/mcp'
+  const oldIdentity = identityFor(row, 'global')
+  assert.equal(JSON.stringify(oldIdentity).includes('old.example'), false)
+  const events = [{
+    type: DISCLOSURE_RECORD,
+    ignorable: true,
+    data: {
+      version: 2,
+      tools: [{
+        toolName: 'mcp__exa__web_search_exa',
+        serverName: 'exa',
+        serverIdentity: oldIdentity.identity
+      }]
+    }
+  }]
+  process.env[name] = 'https://new.example/mcp'
+  const { tools, disclosure, plugin } = mount(t, {
+    session: fakeSession('profile-env-changed', events),
+    globals: [definition('mcp__exa__web_search_exa')],
+    globalsRows: [row]
+  })
+  await plugin.ready
+  assert.equal(tools.registration('mcp__exa__web_search_exa'), undefined)
+  assert.deepEqual(disclosure.list('profile-env-changed'), [])
 })

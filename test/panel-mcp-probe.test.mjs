@@ -289,3 +289,96 @@ test('a malformed MCP document still leaves a visible resolve diagnostic', async
   assert.ok(snapshot.warnings.length > 0)
   assert.equal(readFileSync(join(tree.cwd, '.dsh', 'mcp.yml'), 'utf8'), 'servers: [unclosed\n')
 })
+
+test('a failed probe keeps the last successful catalog and exposes the separate failure state', async (t) => {
+  const tree = fixture(t)
+  writeMcp(tree, [projectServer('remote')])
+  let toolNames = ['alpha', 'beta']
+  const { gateway } = gatewayFor({
+    env: tree.env,
+    dshHome: tree.dshHome,
+    probe: () => toolNames.length > 0
+      ? { ok: true, toolNames }
+      : { ok: false, stage: 'connect', message: 'temporary outage' }
+  })
+  const success = await gateway.probe(tree.cwd, 'remote')
+  assert.equal(success.ok, true)
+  assert.equal(success.toolCount, 2)
+  toolNames = []
+  const failed = await gateway.probe(tree.cwd, 'remote')
+  assert.equal(failed.ok, false)
+  assert.equal(failed.connected, false)
+  assert.equal(failed.catalogWritten, true)
+  assert.equal(failed.toolCount, 2, 'the preserved directory is still counted')
+  const row = failed.snapshot.mcp.find((entry) => entry.server === 'remote')
+  assert.equal(row.cachedToolCount, 2, 'the failed probe does not erase the last successful tools')
+  assert.equal(row.catalogOk, true)
+  assert.equal(row.catalogProbeStatus, 'failed')
+  assert.equal(row.catalogStage, 'connect')
+  assert.match(row.catalogMessage, /temporary outage/)
+
+  toolNames = ['alpha', 'beta', 'gamma']
+  const recovered = await gateway.probe(tree.cwd, 'remote')
+  assert.equal(recovered.ok, true)
+  const recoveredRow = recovered.snapshot.mcp.find((entry) => entry.server === 'remote')
+  assert.equal(recoveredRow.cachedToolCount, 3)
+  assert.equal(recoveredRow.catalogProbeStatus, 'ok')
+  assert.equal(recoveredRow.catalogMessage, null)
+})
+
+test('a probe that throws records a failure state while preserving the last directory', async (t) => {
+  const tree = fixture(t)
+  writeMcp(tree, [projectServer('remote')])
+  let fail = false
+  const { gateway } = gatewayFor({
+    env: tree.env,
+    dshHome: tree.dshHome,
+    probe: () => {
+      if (fail) throw new Error('spawn failed suddenly')
+      return { ok: true, toolNames: ['alpha'] }
+    }
+  })
+  await gateway.probe(tree.cwd, 'remote')
+  fail = true
+  const thrown = await gateway.probe(tree.cwd, 'remote')
+  assert.equal(thrown.ok, false)
+  assert.equal(thrown.catalogWritten, true)
+  assert.equal(thrown.toolCount, 1)
+  assert.match(thrown.error, /spawn failed suddenly/)
+  const row = thrown.snapshot.mcp.find((entry) => entry.server === 'remote')
+  assert.equal(row.cachedToolCount, 1)
+  assert.equal(row.catalogProbeStatus, 'failed')
+  assert.equal(row.catalogStage, 'connect')
+})
+
+test('two workspaces with the same server name keep separate catalogs', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-probe-scope-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const home = join(root, 'home')
+  const dshHome = join(root, 'dsh')
+  mkdirSync(home, { recursive: true })
+  mkdirSync(dshHome, { recursive: true })
+  const env = { HOME: home, DSH_HOME: dshHome }
+  const first = fixture(t)
+  const second = fixture(t)
+  writeMcp(first, [projectServer('remote', { url: 'https://one.example/mcp' })])
+  writeMcp(second, [projectServer('remote', { url: 'https://two.example/mcp' })])
+  const { gateway } = gatewayFor({
+    env,
+    dshHome,
+    probe: (config) => ({
+      ok: true,
+      toolNames: [String(config.url).includes('one') ? 'one_tool' : 'two_tool']
+    })
+  })
+  const firstProbe = await gateway.probe(first.cwd, 'remote')
+  const secondProbe = await gateway.probe(second.cwd, 'remote')
+  assert.deepEqual(firstProbe.record.toolNames, ['one_tool'])
+  assert.deepEqual(secondProbe.record.toolNames, ['two_tool'])
+  const secondRow = secondProbe.snapshot.mcp.find((entry) => entry.server === 'remote')
+  const firstRow = firstProbe.snapshot.mcp.find((entry) => entry.server === 'remote')
+  assert.equal(firstRow.cachedToolCount, 1)
+  assert.equal(secondRow.cachedToolCount, 1)
+  const firstAgain = await gateway.statusAt(first.cwd)
+  assert.equal(firstAgain.mcp.find((entry) => entry.server === 'remote').cachedToolCount, 1)
+})

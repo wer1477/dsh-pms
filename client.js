@@ -213,7 +213,7 @@ window.__ModuleLoader__.load({
           title: row.runtimeError,
         };
       }
-      if (row.catalogOk === false) {
+      if (row.catalogProbeStatus === 'failed' || row.catalogOk === false) {
         return {
           text: `探测失败${row.catalogStage ? `（${row.catalogStage}）` : ''}`,
           color: COLORS.error,
@@ -329,7 +329,10 @@ window.__ModuleLoader__.load({
                   busy: modeBusy || probeBusy,
                   onClick: () => props.onToggle(row, !row.disabled),
                 }),
-                row.canProbe && (row.toolCount === null || row.catalogOk === false || row.runtimeError)
+                row.canProbe && (row.toolCount === null
+                  || row.catalogOk === false
+                  || row.catalogProbeStatus === 'failed'
+                  || row.runtimeError)
                   ? h('button', {
                       style: styles.button,
                       disabled: modeBusy || probeBusy,

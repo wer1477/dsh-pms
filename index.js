@@ -848,7 +848,7 @@ export async function apply(ctx, config = {}) {
  * record; it is imported lazily so an older harness that lacks it degrades to
  * in-process disclosure instead of failing plugin activation.
  * @param session - live session.
- * @param added - names newly disclosed.
+ * @param added - identity-bearing disclosure records newly added.
  * @returns A promise that resolves after the record is committed.
  */
 async function persistDisclosureRecord(session, added) {

@@ -840,3 +840,26 @@ test('a connect-stage runtime failure is labelled as a connection failure', asyn
   assert.match(textOf(renderer.root), /连接失败/)
   assert.doesNotMatch(textOf(renderer.root), /启动失败/)
 })
+
+test('a failed probe keeps the cached count but still shows the failure state', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  transport.respond(transport.calls[0], snapshot({
+    mcp: [row({
+      server: 'remote',
+      kind: 'project',
+      toolCount: 2,
+      cachedToolCount: 2,
+      catalogSource: 'cache',
+      catalogOk: true,
+      catalogProbeStatus: 'failed',
+      catalogStage: 'connect',
+      catalogMessage: 'temporary outage',
+      canProbe: true,
+    })],
+  }))
+  await settle(renderer)
+  const text = textOf(renderer.root)
+  assert.match(text, /探测失败（connect）/)
+  const probe = find(renderer.root, (node) => node.props?.['data-action'] === 'probe')
+  assert.ok(probe, 'a preserved failure can be retried')
+})

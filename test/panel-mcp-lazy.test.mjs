@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { parse as parseYaml } from 'yaml'
 import { readGlobalConfig } from '../lib/global-config.js'
 import { writeCatalog, recordFromProbe } from '../lib/mcp-catalog.js'
+import { serverIdentityOf } from '../lib/mcp-identity.js'
 import { createProgressiveMount } from '../lib/mcp-progressive.js'
 import { PmsPanelGateway } from '../lib/panel.js'
 
@@ -133,8 +134,27 @@ test('statusAt reports the master switch, row modes and cached/live counts', asy
       { serverName: 'pinned', transport: 'streamable-http', url: 'https://pinned.example/mcp', progressive: false }
     ]
   }))
-  writeCatalog(home, recordFromProbe('arxiv', { kind: 'streamable-http' }, { ok: true, toolNames: ['a', 'b', 'c'] }))
-  writeCatalog(home, recordFromProbe('exa', { kind: 'streamable-http' }, { ok: true, toolNames: ['old'] }))
+  const arxivServer = {
+    serverName: 'arxiv',
+    sourcePath: join(cwd, '.dsh', 'mcp.yml'),
+    config: {
+      serverName: 'arxiv',
+      transport: 'streamable-http',
+      url: 'https://arxiv.example/mcp',
+      description: 'Papers'
+    }
+  }
+  const exaRow = {
+    serverName: 'exa',
+    sourcePath: 'profile:mcp-exa',
+    config: {
+      serverName: 'exa',
+      transport: 'streamable-http',
+      url: 'https://exa.example/mcp'
+    }
+  }
+  writeCatalog(home, recordFromProbe(serverIdentityOf(arxivServer, 'project'), { kind: 'streamable-http' }, { ok: true, toolNames: ['a', 'b', 'c'] }))
+  writeCatalog(home, recordFromProbe(serverIdentityOf(exaRow, 'global'), { kind: 'streamable-http' }, { ok: true, toolNames: ['old'] }))
   const settings = {
     boundary: '',
     rootMarkers: ['.git'],

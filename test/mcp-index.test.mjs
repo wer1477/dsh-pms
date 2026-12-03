@@ -38,15 +38,31 @@ function sampleIndex() {
 }
 
 test('the index carries public names, servers and descriptions', () => {
-  const index = sampleIndex()
-  assert.equal(index.servers.length, 2)
-  assert.equal(index.tools.length, 4)
-  const search = index.tools.find((tool) => tool.rawName === 'search_papers')
+  const index = buildIndex([
+    {
+      serverName: 'arxiv',
+      kind: 'project',
+      sourcePath: '/repo/.dsh/mcp.yml',
+      serverIdentity: 'a'.repeat(64),
+      stale: true,
+      probeStatus: 'failed',
+      description: 'Search and download arXiv papers',
+      tools: [{ name: 'search_papers', description: 'Search papers' }]
+    }
+  ])
+  assert.equal(index.servers[0].serverIdentity, 'a'.repeat(64))
+  assert.equal(index.servers[0].stale, true)
+  assert.equal(index.servers[0].probeStatus, 'failed')
+  assert.equal(index.tools[0].serverIdentity, 'a'.repeat(64))
+  const sample = sampleIndex()
+  assert.equal(sample.servers.length, 2)
+  assert.equal(sample.tools.length, 4)
+  const search = sample.tools.find((tool) => tool.rawName === 'search_papers')
   assert.equal(search.publicName, 'mcp__arxiv__search_papers')
   assert.equal(search.serverName, 'arxiv')
   assert.deepEqual(search.paramKeys, ['query'])
-  assert.equal(index.servers[0].toolCount, 2)
-  assert.deepEqual(index.servers[0].toolNames, ['search_papers', 'download_paper'])
+  assert.equal(sample.servers[0].toolCount, 2)
+  assert.deepEqual(sample.servers[0].toolNames, ['search_papers', 'download_paper'])
 })
 
 test('query parsing covers the documented forms', () => {
@@ -60,6 +76,22 @@ test('query parsing covers the documented forms', () => {
 
 test('tokenize ignores punctuation and case', () => {
   assert.deepEqual(tokenize('Payment  卡 review-step!' && 'Payment Card review-step!'), ['payment', 'card', 'review', 'step'])
+})
+
+test('tokenize splits camelCase while keeping the whole lowercased run', () => {
+  assert.deepEqual(tokenize('webSearch'), ['websearch', 'web', 'search'])
+  assert.deepEqual(tokenize('getCodeContext'), ['getcodecontext', 'get', 'code', 'context'])
+  assert.deepEqual(tokenize('arXiv'), ['arxiv'])
+  assert.deepEqual(tokenize('URLParser'), ['urlparser', 'url', 'parser'])
+})
+
+test('a camelCase query finds the same tool as the underscored name', () => {
+  const index = buildIndex([{
+    serverName: 'web',
+    tools: [{ name: 'web_search', description: 'Search the web' }]
+  }])
+  const camel = searchIndex(index, 'webSearch')
+  assert.deepEqual(camel.map((match) => match.publicName), ['mcp__web__web_search'])
 })
 
 test('free text ranks a name hit above a description hit', () => {

@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { parse as parseYaml } from 'yaml'
-import { catalogPath } from '../lib/mcp-catalog.js'
 import { PmsPanelGateway } from '../lib/panel.js'
 
 /** A temporary directory removed after the test. */
@@ -648,8 +647,11 @@ test('probe errors, records, cache files and logs never contain expanded credent
   assert.equal(outcome.record.ok, false)
   assert.equal(typeof outcome.error, 'string')
   assert.equal(JSON.stringify(outcome).includes(secret), false)
-  const cachePath = catalogPath(tree.dshHome, 'remote')
-  const cache = readFileSync(cachePath, 'utf8')
+  const cacheDirectory = join(tree.dshHome, 'cache', 'dsh-pms', 'catalog')
+  const readCaches = () => readdirSync(cacheDirectory)
+    .map((name) => readFileSync(join(cacheDirectory, name), 'utf8'))
+    .join('\n')
+  const cache = readCaches()
   assert.equal(cache.includes(secret), false)
   assert.equal(cache.includes('user:'), false)
 
@@ -661,5 +663,5 @@ test('probe errors, records, cache files and logs never contain expanded credent
   const success = await gateway.probe(tree.cwd, 'remote')
   assert.equal(success.ok, true)
   assert.equal(JSON.stringify(success).includes(secret), false)
-  assert.equal(readFileSync(cachePath, 'utf8').includes(secret), false)
+  assert.equal(readCaches().includes(secret), false)
 })
