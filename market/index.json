@@ -84,11 +84,11 @@
       "versions": [
         {
           "version": "0.2.0",
-          "publishTimestamp": 1796293911,
+          "publishTimestamp": 1796294641,
           "source": {
             "type": "git",
             "url": "https://github.com/wer1477/dsh-pms.git",
-            "commit": "4b2916726e5366ed7ebbbf74151878d1c6cfa982"
+            "commit": "0ad630a81812182da517a8ee32b3d8ebd59d973e"
           },
           "engines": {
             "dsh": "^0.2.2-rc.3"
