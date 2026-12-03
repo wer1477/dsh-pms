@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Layered configuration",
-    "description": "Inherits AGENTS.md instructions, MCP servers and skills along the directory ancestor chain, mounts each server whole from the nearest level, reports which level contributes what, and lets the settings panel set the boundary or isolate/restore inheritance per level.",
+    "description": "Inherits AGENTS.md instructions, MCP servers and skills along the directory ancestor chain; lazy-loads MCP tools through mcp_search; and lets the settings panel set the boundary, show where each item comes from, and isolate or restore inheritance per level.",
     "detail": "docs/DETAIL.md"
   }
 }

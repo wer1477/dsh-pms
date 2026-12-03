@@ -240,6 +240,9 @@ export async function apply(ctx, config = {}) {
           agent,
           servers,
           globals,
+          /* A disable list also names profile rows; the mount hides those tools
+             from this Agent instead of leaving the global registration visible. */
+          disabled: snapshot.effective.mcp.disable,
           dshHome,
           disclosure,
           trace
@@ -369,6 +372,21 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     watcher?.close()
+    /* Dispose every per-Agent fiber before dropping the map: an unload or a
+       re-apply would otherwise leave the old `mcp_search` registration and a
+       connector still bound to the previous settings. One failing fiber must
+       not keep the remaining ones alive. */
+    for (const state of mounted.values()) {
+      for (const fiber of state.fibers) {
+        try {
+          Promise.resolve(fiber?.dispose?.()).catch((error) => {
+            trace(`dispose failed: ${messageOf(error)}`)
+          })
+        } catch (error) {
+          trace(`dispose failed: ${messageOf(error)}`)
+        }
+      }
+    }
     mounted.clear()
     liveAgents.clear()
     remounting.clear()

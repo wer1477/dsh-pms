@@ -4,10 +4,10 @@
 
 ## 功能
 
-- **提示词**：把 `AGENTS.md` / `CLAUDE.md` 的祖先层（boundary → 上游项目根之上）注入 system prompt；`inherit: false` 同样截断该目录之上由 dsh-pms 负责的提示词段。
+- **提示词**：只把「项目根之上 → 母目录」的 `AGENTS.md` / `CLAUDE.md` 祖先段注入 system prompt；项目根之内的 `AGENTS.md` / `CLAUDE.md` 由 DSH 自带 `dsh-agent-instructions` 管理。`inherit: false` 只截断 dsh-pms 负责的这段祖先提示词，不影响 `dsh-agent-instructions` 的项目内提示词。
 - **MCP**：读取 `.dsh/mcp.yml` 链，按近层覆盖合并；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层。
-- **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`order`、`disable`/`enable`；`inherit: false` 同时截断该层之上的提示词、MCP 与技能。
+- **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`order`、`disable`/`enable`；`inherit: false` 在 dsh-pms 负责的范围内同时截断祖先提示词、MCP 与技能（项目根之内的提示词仍由 `dsh-agent-instructions` 管理，不受影响）。
 - **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载。
 - **设置页**：「分层配置」section 顶部是母目录配置栏，下面四个 tab（MCP / 技能 / 提示词 / 继承与隔离），每行末尾标出来源层；边界与 `inherit` 可直接在面板修改。
 
@@ -34,10 +34,10 @@ mcpLazyLoading:
 1. 项目级 server 启动时不建立连接，索引来自 `$DSH_HOME/cache/dsh-pms/catalog/<server>.json`；没有缓存时只用 server 名和配置里的 `description`。
 2. 首次调用 `mcp_search` 且命中某个 server/工具时，才在 Agent 下的隐藏 scope 连接它，连接成功后刷新缓存，并把定义克隆成 `tools.register(def, { when })` 的 agent-scope 注册；`when` 在下一步变为 true，原生 `mcp__<server>__<tool>` 带着完整参数 schema 出现。
 3. `mcp_search` 支持 `{ server: "name" }` 整组加载（类 Skill），也支持 `{ query: "关键词" }` 检索工具名/描述（类 Claude Tool Search）；`select:<name>` 精确选择，`*` 只列清单。
-4. profile 中已连接的官方 `mcp-client` 行若不在 `eagerServers`，会被 `ctx.tools.restrict({ deny })` 从 agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。`eagerServers` 中的 server 不遮蔽、保持常驻。
+4. profile 中已连接的官方 `mcp-client` 行若不在 `eagerServers`，会被 `ctx.tools.restrict({ deny })` 从 agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。`eagerServers` 中的 server 不遮蔽。被 `.dsh/pms.yml` 的 `mcp.disable` 命中的 profile server 则一律遮蔽（即使列在 `eagerServers`），也不会进入 `mcp_search` 索引或被克隆。
 5. 已解锁工具名按 session 写入 `plugin:dsh-pms/mcp-disclosure` 非 surface 记录；`--resume` 时读出并恢复克隆（项目级 server 会在后台重连）。
 
-总开关关闭时，所有项目级 server 整装挂载，profile 行保持原样，不注册 `mcp_search`。
+总开关关闭时，所有项目级 server 整装挂载，profile 行保持原样（仍受 `mcp.disable` 约束），不注册 `mcp_search`。
 
 ## 设置页
 
@@ -58,7 +58,7 @@ mcpLazyLoading:
 从近到远展示**完整祖先链**：`L0` 是当前目录，往上依次是祖先与母目录（`includeBoundary` 为 true 时母目录本身也在链上）。
 
 - 每层显示：层级徽标、目录、命中的配置标签（`提示词` / `MCP` / `技能` / `pms.yml`）、状态（`生效` / `隔离点` / `已截断`）；
-- 被更近层 `inherit: false` 截断的上层仍然列出，但整体灰显并标「已截断」，不再参与三类配置合并；
+- 被更近层 `inherit: false` 截断的上层仍然列出，但整体灰显并标「已截断」，不再参与 dsh-pms 的三类配置合并（项目根之内的提示词仍由 `dsh-agent-instructions` 管理）；
 - 行内「隔离此层 / 恢复继承」调用 `setLayerInherit({ dir, inherit, cwdChoice? })`：读取该层已有的 `.dsh/pms.yml`（或 `.yaml` / `.json`），只增删 `inherit` 键，完整保留 `mcp` / `skills` / `instructions` / `order` 等字段；被截断层禁用该按钮；
 - 行内「设为母目录」调用 `setBoundary`，已是母目录的行显示禁用的「当前母目录」；
 - 两个写操作都返回新快照并即时热重载，无需重启。

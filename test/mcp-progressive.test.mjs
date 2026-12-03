@@ -149,6 +149,7 @@ function mount(t, options) {
     agent: { session: options.session ?? fakeSession() },
     servers: options.servers ?? [],
     globals: options.globalsRows ?? [],
+    disabled: options.disabled ?? [],
     dshHome: options.dshHome,
     disclosure,
     trace: () => {},
@@ -282,6 +283,45 @@ test('an eager profile server is not denied and gets no clone', async (t) => {
   assert.deepEqual(tools.denyFilters, [])
   assert.equal(tools.registration('mcp_search'), undefined)
   assert.deepEqual(tools.visible(), ['mcp__exa__web_search_exa'])
+})
+
+test('a policy-disabled profile server is denied and left out of the index', async (t) => {
+  const home = tempHome(t)
+  seedCatalog(home, 'arxiv', ['search_papers'])
+  const exa = definition('mcp__exa__web_search_exa')
+  const { tools } = mount(t, {
+    dshHome: home,
+    disabled: ['exa'],
+    servers: [{ serverName: 'arxiv', config: { description: 'Papers' } }],
+    remote: { arxiv: [definition('mcp__arxiv__search_papers')] },
+    globals: [exa],
+    globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }]
+  })
+
+  assert.deepEqual([...tools.denyFilters[0]], ['mcp__exa__web_search_exa'])
+  assert.equal(tools.visible().includes('mcp__exa__web_search_exa'), false)
+  const search = tools.registration('mcp_search')
+  assert.doesNotMatch(search.definition.description, /exa \(profile/u)
+  const result = await search.definition.execute({ server: 'exa' })
+  assert.deepEqual(result.unknown, ['exa'])
+  assert.deepEqual(result.granted, [])
+  assert.equal(tools.registration('mcp__exa__web_search_exa'), undefined)
+})
+
+test('a disabled profile server stays hidden even when listed eager', (t) => {
+  const exa = definition('mcp__exa__web_search_exa')
+  const { tools } = mount(t, {
+    disabled: ['exa'],
+    eagerServers: ['exa'],
+    globals: [exa],
+    globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }]
+  })
+
+  assert.deepEqual([...tools.denyFilters[0]], ['mcp__exa__web_search_exa'])
+  assert.deepEqual(tools.visible(), [])
+  assert.equal(tools.registration('mcp_search'), undefined)
+  tools.addGlobal(definition('mcp__exa__late_tool'))
+  assert.equal(tools.visible().includes('mcp__exa__late_tool'), false)
 })
 
 test('the eager list keeps one project server resident while another stays lazy', async (t) => {

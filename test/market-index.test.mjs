@@ -12,6 +12,17 @@ const manifest = readJson('package.json')
 const index = readJson('market/index.json')
 const plugin = index.plugins.find((entry) => entry.name === manifest.name)
 
+/** The author string the package and the market index must agree on. */
+const AUTHOR = typeof manifest.author === 'string' ? manifest.author : manifest.author?.name
+/** Canonical Git clone URL derived from package.json, without the `git+` prefix. */
+const REPOSITORY = canonicalRepositoryUrl(manifest)
+/** Browser-facing repository URL derived from the same source. */
+const REPOSITORY_BASE = REPOSITORY.replace(/\.git$/u, '')
+/** `owner/repo` path derived from the repository URL. */
+const REPOSITORY_PATH = new URL(REPOSITORY_BASE).pathname.replace(/^\/+|\/+$/gu, '')
+/** Raw-content base for the repository's default branch. */
+const RAW_BASE = `https://raw.githubusercontent.com/${REPOSITORY_PATH}`
+
 const NUMERIC = '(?:0|[1-9]\\d*)'
 const PRERELEASE_PART = `(?:${NUMERIC}|\\d*[a-zA-Z-][0-9a-zA-Z-]*)`
 const SEMVER = new RegExp(
@@ -20,7 +31,30 @@ const SEMVER = new RegExp(
 )
 const COMMIT = /^[0-9a-f]{40}$/u
 const LANGUAGE = /^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/u
-const REPOSITORY = 'https://github.com/wer1477/dsh-pms.git'
+
+/**
+ * Read the canonical HTTPS clone URL a package manifest declares.
+ * @param source - parsed `package.json`.
+ * @returns The URL without the `git+` prefix.
+ */
+function canonicalRepositoryUrl(source) {
+  const raw = source?.repository?.url
+  assert.equal(typeof raw, 'string', 'package.json must declare repository.url')
+  const url = new URL(raw.replace(/^git\+/u, ''))
+  assert.equal(url.protocol, 'https:')
+  assert.equal(url.username, '')
+  assert.equal(url.password, '')
+  return url.href
+}
+
+/**
+ * Escape text for use inside a regular expression.
+ * @param text - literal text.
+ * @returns The escaped pattern.
+ */
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
 
 /** Assert a LocalizedText value: a non-empty string or a language map with `en`. */
 function assertLocalizedText(value) {
@@ -61,11 +95,13 @@ test('the listed plugin matches package.json and links to the public repository'
   assert.equal(plugin.name, manifest.name)
   if (plugin.title !== undefined) assertLocalizedText(plugin.title)
   if (plugin.description !== undefined) assertLocalizedText(plugin.description)
-  assert.equal(plugin.author, 'wer1477')
+  assert.equal(plugin.author, AUTHOR)
   assertHttpsUrl(plugin.icon)
   assertHttpsUrl(plugin.homepage)
   assertHttpsUrl(plugin.repository.url)
-  assert.ok(plugin.repository.url.startsWith('https://github.com/wer1477/dsh-pms'))
+  assert.equal(plugin.repository.url, REPOSITORY_BASE)
+  assert.equal(plugin.homepage, manifest.homepage)
+  assert.ok(plugin.icon.startsWith(`${RAW_BASE}/`), 'the icon must live in the package repository')
 })
 
 test('every version is a pinned, timestamped Git release', () => {
@@ -114,12 +150,13 @@ test('category, labels, and keywords are declared and well formed', () => {
 test('package.json carries public distribution metadata and a safe files whitelist', () => {
   assert.match(manifest.version, SEMVER)
   assert.equal(manifest.license, 'MIT')
-  assert.equal(manifest.author, 'wer1477')
+  assert.equal(typeof AUTHOR, 'string')
+  assert.ok(AUTHOR.length > 0)
   assert.equal(Object.hasOwn(manifest, 'private'), false)
-  assertHttpsUrl(manifest.homepage)
-  assertHttpsUrl(manifest.bugs.url)
+  assert.equal(manifest.homepage, `${REPOSITORY_BASE}#readme`)
+  assert.equal(manifest.bugs.url, `${REPOSITORY_BASE}/issues`)
   assert.equal(manifest.repository.type, 'git')
-  assert.match(manifest.repository.url, /^git\+https:\/\/github\.com\/wer1477\/dsh-pms\.git$/u)
+  assert.equal(manifest.repository.url, `git+${REPOSITORY}`)
   assert.ok(Array.isArray(manifest.keywords) && manifest.keywords.length > 0)
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
   assert.ok(existsSync(resolve(ROOT, manifest.dsh.bundle.patch)))
@@ -159,11 +196,17 @@ test('README, LICENSE, and the icon referenced by the index exist', () => {
   }
   const license = readText('LICENSE')
   assert.match(license, /^MIT License/u)
-  assert.match(license, /Copyright \(c\) 2026 wer1477/u)
+  assert.match(license, new RegExp(`Copyright \\(c\\) 2026 ${escapeRegExp(AUTHOR)}`, 'u'))
 
   const readme = readText('README.md')
-  assert.match(readme, /raw\.githubusercontent\.com\/wer1477\/dsh-pms\/master\/market\/index\.json/u)
-  assert.match(readme, /dsh plugin --profile web add github:wer1477\/dsh-pms/u)
+  assert.match(
+    readme,
+    new RegExp(`raw\\.githubusercontent\\.com/${escapeRegExp(REPOSITORY_PATH)}/master/market/index\\.json`, 'u')
+  )
+  assert.match(
+    readme,
+    new RegExp(`dsh plugin --profile web add github:${escapeRegExp(REPOSITORY_PATH)}`, 'u')
+  )
   assert.match(readme, /\$DSH_HOME\/pms\.yml/u)
   assert.match(readme, /\.dsh\/mcp\.yml/u)
 })

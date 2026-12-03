@@ -24,10 +24,10 @@
 ## 功能
 
 - **目录分层继承**：从母目录（boundary）向下到会话工作目录，每一层都可以放自己的 `AGENTS.md`、`.dsh/mcp.yml`、`.dsh/skills` 和策略文件；近层优先，结果可解释。
-- **提示词**：DSH 自带的 instructions provider 负责项目根到工作目录这一段；dsh-pms 补齐「母目录 → 项目根之上」的 `AGENTS.md` / `CLAUDE.md` 祖先段，并让两段共享同一条链和同一个 `inherit: false` 截断点。
+- **提示词**：DSH 自带的 `dsh-agent-instructions` 负责项目根到工作目录这一段（含项目根之内的 `AGENTS.md` / `CLAUDE.md`）；dsh-pms 只补齐「项目根之上 → 母目录」的祖先段，`inherit: false` 也只截断这段由它负责的提示词，两段互不越界。
 - **MCP**：读取 `.dsh/mcp.yml`（以及 `.yaml` / `.json` / `.mcp.json`）链，同名服务器由最近一层整条覆盖；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链；同名技能由最近一层胜出。
-- **隔离**：任意一层的 `.dsh/pms.yml` 写 `inherit: false`，即截断该层之上由 dsh-pms 负责的提示词、MCP 与技能。
+- **隔离**：任意一层的 `.dsh/pms.yml` 写 `inherit: false`，即截断该层之上由 dsh-pms 负责的祖先提示词、MCP 与技能；项目根之内的提示词仍由 DSH 自带的 `dsh-agent-instructions` 管理。
 - **设置看板**：母目录配置栏、MCP / 技能 / 提示词 / 继承与隔离四个 tab；每行标出来源层，可直接切换延迟加载、启用/禁用和按层隔离。
 - **跨平台**：Windows、macOS、Linux 使用同一套路径语义；CI 在六种组合上运行。
 - **零构建**：纯 ESM，手写浏览器半包，不需要编译步骤。
@@ -55,12 +55,12 @@ AGENTS.md                     # 或 CLAUDE.md / AGENTS.local.md / CLAUDE.local.m
 
 | 内容 | 每层读取 | 合并规则 |
 |---|---|---|
-| 提示词 | `AGENTS.md`、`CLAUDE.md`、`AGENTS.local.md`、`CLAUDE.local.md` | 沿链拼接；同一目录同名文件去重；受字节预算限制 |
+| 提示词 | `AGENTS.md`、`CLAUDE.md`、`AGENTS.local.md`、`CLAUDE.local.md` | 只拼接项目根之上 → 母目录的祖先段；同一目录同名文件去重；受字节预算限制 |
 | MCP | `.dsh/mcp.yml`、`.dsh/mcp.yaml`、`.dsh/mcp.json`、`.mcp.json` | 同名服务器由近层整条覆盖 |
 | 技能 | `.dsh/skills`、`.agents/skills` | 同名技能由近层覆盖 |
 | 策略 | `.dsh/pms.yml`、`.dsh/pms.yaml`、`.dsh/pms.json` | 逐项近层优先；`disable` 累加，近层 `enable` 可取消 |
 
-`inherit: false` 出现在哪一层，该层之上就不再参与三类内容的合并。设置页的「继承与隔离」会列出被截断的层，并标明截断点。
+`inherit: false` 出现在哪一层，该层之上由 dsh-pms 负责的祖先提示词、MCP 与技能就都被截断；其中提示词只涉及「项目根之上 → 母目录」的祖先段，项目根之内的 `AGENTS.md` / `CLAUDE.md` 由 DSH 自带 `dsh-agent-instructions` 管理，不受本插件影响。设置页的「继承与隔离」会列出被截断的层，并标明截断点。
 
 ## 环境要求
 
@@ -138,7 +138,7 @@ mcpLazyLoading:
 ```yaml
 # <项目>/.dsh/pms.yml
 version: 1
-inherit: false          # 截断该层之上的提示词、MCP 与技能
+inherit: false          # 截断 dsh-pms 负责的祖先提示词、MCP 与技能
 mcp:
   disable: [arxiv]      # 禁用某个服务器（累加）
   enable: [docs]        # 取消上层对 docs 的禁用
@@ -199,7 +199,7 @@ mcpServers:
 1. **启动不连接**：项目级服务器不在启动时建立连接。`mcp_search` 的索引来自配置里的名称/描述和 `$DSH_HOME/cache/dsh-pms/catalog/` 下的工具目录缓存；没有缓存时只有名称与描述。
 2. **按需连接**：第一次命中某个服务器时，在 Agent 下的隐藏 scope 里连接它，刷新缓存，并把工具定义克隆成带 `when` 门控的注册项。下一步 `when` 变为 true，原生 `mcp__<server>__<tool>` 带着完整参数 schema 出现。
 3. **整组或精确加载**：可以按服务器整组加载，也可以按关键词或精确工具名加载。
-4. **profile 服务器**：官方 `mcp-client` 已连接的 profile 行，若不在 `eagerServers`，会被从 Agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。
+4. **profile 服务器**：官方 `mcp-client` 已连接的 profile 行，若不在 `eagerServers`，会被从 Agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。`eagerServers` 中的 server 不遮蔽；但被 `.dsh/pms.yml` 的 `mcp.disable` 命中的 profile server 一律遮蔽（即使也在 `eagerServers` 中），且不进入 `mcp_search` 索引。
 5. **会话恢复**：已解锁的工具名按 session 写入 `plugin:dsh-pms/mcp-disclosure` 非 surface 记录，`--resume` 时恢复；项目级服务器会在后台重连。
 
 `mcp_search` 的输入形式：
@@ -225,7 +225,7 @@ mcpServers:
 - `select:`：按精确工具名加载。
 - `*`：只列出服务器清单，不加载任何工具。
 
-关闭总开关后，所有项目级服务器启动即整装挂载，profile 行保持原样，不注册 `mcp_search`。
+关闭总开关后，所有项目级服务器启动即整装挂载，profile 行保持原样（仍受 `mcp.disable` 约束），不注册 `mcp_search`。
 
 ## 设置看板
 

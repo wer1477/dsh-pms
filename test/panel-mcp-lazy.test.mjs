@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { parse as parseYaml } from 'yaml'
 import { readGlobalConfig } from '../lib/global-config.js'
 import { writeCatalog, recordFromProbe } from '../lib/mcp-catalog.js'
+import { createProgressiveMount } from '../lib/mcp-progressive.js'
 import { PmsPanelGateway } from '../lib/panel.js'
 
 /** A temporary harness home. */
@@ -30,6 +31,32 @@ function gatewayFor(options) {
 /** A minimal tool registry with live profile definitions. */
 function fakeTools(definitions) {
   return { definitions: () => definitions }
+}
+
+/**
+ * A profile tool registry that records the deny filters an Agent mount installs.
+ * @param definitions - global definitions, as a loaded profile row registers them.
+ * @returns `{ tools, denyFilters }`.
+ */
+function fakeProfileTools(definitions) {
+  const denyFilters = []
+  return {
+    denyFilters,
+    tools: {
+      definitions: () => definitions,
+      restrict(filter) {
+        denyFilters.push(new Set(filter.deny ?? []))
+        return () => {
+          denyFilters.pop()
+        }
+      },
+      visible() {
+        const denied = new Set()
+        for (const filter of denyFilters) for (const name of filter) denied.add(name)
+        return definitions.filter((definition) => !denied.has(definition.name)).map((definition) => definition.name)
+      }
+    }
+  }
 }
 
 test('setLazyLoading writes pms.yml and triggers a reload', async (t) => {
@@ -102,7 +129,8 @@ test('statusAt reports the master switch, row modes and cached/live counts', asy
   writeFileSync(join(cwd, '.dsh', 'mcp.yml'), JSON.stringify({
     servers: [
       { serverName: 'arxiv', transport: 'streamable-http', url: 'https://arxiv.example/mcp', description: 'Papers' },
-      { serverName: 'local', transport: 'stdio', command: 'node', args: ['server.js'] }
+      { serverName: 'local', transport: 'stdio', command: 'node', args: ['server.js'] },
+      { serverName: 'pinned', transport: 'streamable-http', url: 'https://pinned.example/mcp', progressive: false }
     ]
   }))
   writeCatalog(home, recordFromProbe('arxiv', { kind: 'streamable-http' }, { ok: true, toolNames: ['a', 'b', 'c'] }))
@@ -154,6 +182,8 @@ test('statusAt reports the master switch, row modes and cached/live counts', asy
   const local = snapshot.mcp.find((row) => row.server === 'local')
   assert.equal(local.loadingMode, 'lazy')
   assert.equal(local.toolCount, null)
+  const pinned = snapshot.mcp.find((row) => row.server === 'pinned')
+  assert.equal(pinned.loadingMode, 'eager', 'progressive: false must report eager')
   const exa = snapshot.mcp.find((row) => row.server === 'exa')
   assert.equal(exa.kind, 'global')
   assert.equal(exa.loadingMode, 'lazy')
@@ -178,4 +208,91 @@ test('a failed reload is reported but the write stays committed', async (t) => {
   assert.equal(result.ok, true)
   assert.match(result.reloadError, /remount failed/)
   assert.equal(readGlobalConfig(env).config.mcpLazyLoading.enabled, false)
+})
+
+test('setDisabled on a profile row writes the policy, reports disabled, and hides its tools', async (t) => {
+  const home = tempHome(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-profile-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, '.git'), { recursive: true })
+  const definitions = [
+    { name: 'mcp__exa__web_search_exa', description: 'web' },
+    { name: 'mcp__exa__get_code_context_exa', description: 'code' }
+  ]
+  const gateway = gatewayFor({
+    env: { DSH_HOME: home },
+    dshHome: home,
+    settings: {
+      boundary: '',
+      rootMarkers: ['.git'],
+      maxDepth: 4,
+      includeBoundary: false,
+      policyFiles: ['.dsh/pms.yml'],
+      mcpFiles: ['.dsh/mcp.yml'],
+      skillDirs: ['.dsh/skills'],
+      mcpLazyLoading: { enabled: true, eagerServers: [] },
+      instructions: { enabled: false, maxBytes: 1000 }
+    },
+    ctx: {
+      get(name) {
+        if (name === 'tools') return fakeTools(definitions)
+        if (name === 'agents') return { list: () => [] }
+        return undefined
+      },
+      loader: {
+        entries: () => [{
+          id: 'mcp-exa',
+          options: {
+            name: '@deepseek-ai/dsh-mcp-client',
+            config: { serverName: 'exa', transport: 'streamable-http', url: 'https://exa.example/mcp' }
+          }
+        }]
+      }
+    }
+  })
+
+  const written = await gateway.setDisabled('mcp', 'exa', true, cwd)
+  assert.equal(written.ok, true)
+  assert.equal(written.path, join(cwd, '.dsh', 'pms.yml'))
+  const document = parseYaml(readFileSync(written.path, 'utf8'))
+  assert.deepEqual(document.mcp.disable, ['exa'])
+
+  const snapshot = await gateway.statusAt(cwd)
+  assert.deepEqual(snapshot.effective.mcp.disable, ['exa'])
+  const exa = snapshot.mcp.find((row) => row.server === 'exa')
+  assert.equal(exa.kind, 'global')
+  assert.equal(exa.disabled, true)
+
+  /* The same effective disable list is what index.js hands the Agent mount;
+     the profile tools must disappear from that Agent's view. */
+  const profile = fakeProfileTools(definitions)
+  const mount = createProgressiveMount({
+    settings: { mcpLazyLoading: { enabled: true, eagerServers: [] } },
+    agent: { session: { id: 'agent-1', header: { cwd }, snapshotEvents: () => [] } },
+    servers: [],
+    globals: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }],
+    disabled: snapshot.effective.mcp.disable,
+    dshHome: home,
+    trace: () => {}
+  })
+  const cleanups = []
+  mount.apply({
+    tools: profile.tools,
+    logger: { warn() {} },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
+    effect(factory) {
+      cleanups.push(factory())
+    }
+  })
+  assert.deepEqual(
+    [...profile.denyFilters[0]].sort(),
+    ['mcp__exa__get_code_context_exa', 'mcp__exa__web_search_exa']
+  )
+  assert.deepEqual(profile.tools.visible(), [])
+  for (const cleanup of cleanups) cleanup()
 })
