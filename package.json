@@ -1,9 +1,29 @@
 {
   "name": "dsh-pms",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
   "type": "module",
   "description": "Layered instructions, MCP servers and skills for the DeepSeek Harness: one ancestor chain, one settings panel.",
+  "license": "MIT",
+  "author": "wer1477",
+  "homepage": "https://github.com/wer1477/dsh-pms#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wer1477/dsh-pms.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wer1477/dsh-pms/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh-bundle",
+    "agents-md",
+    "mcp",
+    "skills",
+    "layered-configuration",
+    "cross-platform"
+  ],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -18,10 +38,13 @@
     "lib",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "market:refresh": "node scripts/refresh-market-index.mjs"
   },
   "engines": {
     "dsh": "^0.2.2-rc.3"
