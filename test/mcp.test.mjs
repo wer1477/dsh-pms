@@ -78,6 +78,19 @@ test('collectMcpServers reads one file per level and merges it', () => {
   assert.deepEqual(collected.warnings, [])
 })
 
+test('a JSON parse warning never quotes the offending file contents', () => {
+  const secret = 'FAKE_JSON_SECRET_123456'
+  const path = join(A, 'mcp.json')
+  const probe = { readText: () => `{"args": ["${secret}"]` }
+  const levels = [{ id: A, depth: 0, contributions: { mcp: [{ path }] } }]
+  const collected = collectMcpServers(levels, { probe, parseYaml })
+  assert.equal(collected.entries.length, 0)
+  assert.equal(collected.warnings.length, 1)
+  assert.match(collected.warnings[0], /invalid JSON/)
+  assert.equal(collected.warnings[0].includes(secret), false)
+  assert.equal(collected.warnings[0].includes('args'), false)
+})
+
 test('collectMcpServers warns about an unreadable or malformed file', () => {
   const probe = {
     readText: () => {

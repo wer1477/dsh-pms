@@ -367,6 +367,8 @@ export async function apply(ctx, config = {}) {
   ctx.plugin(PmsPanelGateway, {
     settings,
     parseDocument,
+    pluginConfig: config,
+    logger: ctx.logger,
     onConfigChanged: (options) => reload(options)
   })
 

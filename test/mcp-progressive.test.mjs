@@ -136,7 +136,7 @@ function tempHome(t) {
 /** Mount one progressive plugin and return its handles. */
 function mount(t, options) {
   const tools = fakeTools(options.globals ?? [])
-  const connector = fakeConnector(tools, options.remote ?? {})
+  const connector = options.connector ?? fakeConnector(tools, options.remote ?? {})
   const eager = []
   const disclosure = options.disclosure ?? createDisclosureStore()
   const plugin = createProgressiveMount({
@@ -152,7 +152,7 @@ function mount(t, options) {
     disabled: options.disabled ?? [],
     dshHome: options.dshHome,
     disclosure,
-    trace: () => {},
+    trace: options.trace ?? (() => {}),
     connector,
     mountEager: (server) => {
       eager.push(server.serverName)
@@ -376,6 +376,42 @@ test('a restored session reconnects its disclosed project server and grants the 
   const granted = tools.registration('mcp__arxiv__search_papers')
   assert.equal(granted.when(), true)
   assert.equal(tools.registration('mcp__arxiv__download_paper'), undefined)
+})
+
+test('a restored project connection failure is traced without credentials', async (t) => {
+  const secret = 'FAKE_RESTORE_SECRET_123456'
+  const traces = []
+  const failing = {
+    connected: () => undefined,
+    async connect() {
+      throw new Error(`connect https://user:${secret}@host.example/mcp?key=${secret} --api-key ${secret}`)
+    },
+    dispose() {}
+  }
+  const events = [{
+    type: DISCLOSURE_RECORD,
+    ignorable: true,
+    data: { version: 1, tools: ['mcp__remote__search'] }
+  }]
+  const { plugin } = mount(t, {
+    session: fakeSession('resumed', events),
+    servers: [{
+      serverName: 'remote',
+      config: {
+        serverName: 'remote',
+        transport: 'streamable-http',
+        url: `https://user:${secret}@host.example/mcp?key=${secret}`,
+        headers: { Authorization: `Bearer ${secret}` }
+      }
+    }],
+    connector: failing,
+    trace: (message) => traces.push(message)
+  })
+  await plugin.ready
+  const text = traces.join('\n')
+  assert.match(text, /cannot restore remote/)
+  assert.equal(text.includes(secret), false)
+  assert.equal(text.includes('user:'), false)
 })
 
 test('a restored global tool is granted synchronously without a connection', async (t) => {
