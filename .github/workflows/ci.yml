@@ -28,6 +28,9 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
+        with:
+          # market-index.test.mjs resolves every published index pin with git.
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -42,3 +45,6 @@ jobs:
 
       - name: Check the published package contents
         run: npm pack --dry-run
+
+      - name: Verify a packaged install at the minimum and current DSH versions
+        run: node scripts/verify-package-install.mjs

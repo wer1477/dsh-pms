@@ -333,6 +333,63 @@ test('the real registry accepts array and partial-observation providers', async 
   assert.equal((await ctx.skills.get('partial-skill', { cwd: join(tmpdir(), 'dsh-pms-contract') }))?.content, 'partial-skill body')
 })
 
+test('the real registry retries an incomplete discovery and caches only the completed result', async (t) => {
+  const ctx = new Context()
+  const registryFiber = ctx.plugin(SkillRegistry)
+  await waitForService(ctx, 'skills')
+  t.after(async () => {
+    await registryFiber.dispose()
+  })
+
+  const candidate = {
+    name: 'retry-skill',
+    description: 'retry-skill description',
+    invocation: { modelInvocable: true, userInvocable: true },
+    source: 'custom',
+    provider: 'retry-provider',
+    rank: 100,
+    locator: { name: 'retry-skill' }
+  }
+  let calls = 0
+  const providerFiber = ctx.plugin({
+    name: 'test/retry-skills',
+    inject: ['skills'],
+    apply(scope) {
+      scope.skills.registerProvider(() => ({
+        name: 'retry-provider',
+        async list() {
+          calls += 1
+          /* The first observation is incomplete, so the registry must not cache
+             it and must ask again on the next request boundary. */
+          if (calls === 1) return { candidates: [candidate], complete: false }
+          return [candidate]
+        },
+        async get() {
+          return { ...candidate, content: 'retry body', locator: undefined }
+        }
+      }))
+    }
+  })
+  t.after(async () => {
+    await providerFiber.dispose()
+  })
+
+  const lookup = { cwd: join(tmpdir(), 'dsh-pms-retry') }
+  const first = await ctx.skills.snapshot(lookup)
+  assert.equal(first.complete, false)
+  assert.deepEqual(first.skills.map((skill) => skill.name), ['retry-skill'])
+  assert.equal(calls, 1)
+
+  const second = await ctx.skills.snapshot(lookup)
+  assert.equal(second.complete, true, 'the completed observation must be reported complete')
+  assert.deepEqual(second.skills.map((skill) => skill.name), ['retry-skill'])
+  assert.equal(calls, 2, 'an incomplete observation must be retried instead of cached')
+
+  const third = await ctx.skills.snapshot(lookup)
+  assert.equal(third.complete, true)
+  assert.equal(calls, 2, 'a completed observation may be cached')
+})
+
 test('the real registry scopes PMS skills and blocks a disabled default-provider copy', async (t) => {
   const tree = workspace(t)
   const projectSkills = join(tree.cwd, '.dsh', 'skills')

@@ -212,6 +212,33 @@ test('a disabled preview skill stays visible as disabled and is not live', async
   assert.equal(skills.calls.length, 0)
 })
 
+test('a preview uses the panel parser and environment, not the resolved settings object', async (t) => {
+  const tree = fixture(t)
+  writeSkill(join(tree.manual, '.dsh'), 'manual-skill')
+  writeFileSync(
+    join(tree.manual, '.dsh', 'pms.yml'),
+    'skills:\n  disable:\n    - manual-skill\n'
+  )
+  const gateway = gatewayFor({ tree, agents: [agent('live-1', tree.live)], skills: fakeSkills() })
+  /* `resolveSettings()` returns no parser or env; those belong to the panel.
+     A settings object that would throw proves the preview no longer uses it. */
+  gateway.settings = {
+    ...gateway.settings,
+    parseDocument: () => {
+      throw new Error('the resolved settings parser must not run')
+    },
+    env: {}
+  }
+
+  const manual = await gateway.statusAt(tree.manual)
+  assert.equal(manual.ok, true)
+  assert.equal(manual.skillDiscovery.mode, 'preview')
+  assert.equal(manual.skillDiscovery.error, null)
+  const row = manual.skills.find((entry) => entry.name === 'manual-skill')
+  assert.ok(row)
+  assert.equal(row.disabled, true)
+})
+
 test('a live registry failure is reported instead of looking like an empty catalog', async (t) => {
   const tree = fixture(t)
   const skills = fakeSkills(() => {

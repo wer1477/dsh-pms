@@ -9,7 +9,7 @@
 - **MCP**：读取 `.dsh/mcp.yml` 链，按近层覆盖合并；默认延迟加载，由一个 `mcp_search` 按需解锁原生工具。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层；排序步长按每层配置根数动态计算，任意数量自定义根都保持近层优先。`skills.disable` 按名称作用于整个会话技能目录，禁用项不会从默认来源回退。
 - **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`instructions.order`、`instructions.disable`、`mcp`/`skills` 的 `disable`/`enable`；`inherit: false` 在 dsh-pms 负责的范围内同时截断祖先提示词、MCP 与技能（项目根之内的提示词仍由 `dsh-agent-instructions` 管理，不受影响）。
-- **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载。
+- **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载；写盘、应用到运行中 Agent 和热重载错误分别报告，应用失败可在看板重试。
 - **设置页**：「分层配置」section 顶部是母目录配置栏，下面四个 tab（MCP / 技能 / 提示词 / 继承与隔离），每行末尾标出来源层；边界与 `inherit` 可直接在面板修改。
 
 ## 全局配置
@@ -25,6 +25,8 @@ mcpLazyLoading:
 ```
 
 优先级：文件里显式出现的字段 > Cordis `Config` > 内置默认值。`boundary: ""` 会覆盖 profile 里的 `$HOME`，用于关闭 boundary 模式。文件缺失或坏掉时回退到 `Config`；写入会保留未知字段并原子替换。运行中修改该文件，dsh-pms 会重新解析、广播 `pms/config-changed` 并重挂载所有活跃 Agent，无需重启 DSH。
+
+面板写操作把结果拆成三部分：`saved` 表示文件已提交，`apply` 表示运行中 Agent 的应用状态（`applied` / `applying` / `failed`，带受影响 `kinds` 与 `error`），`reloadError` 只表示热重载失败。文件保存成功但重挂载失败时页面保留失败横幅和「重试应用」按钮；`retryApply` 会按失败版本重新应用，不需要重复写文件。模式切换只重建 MCP 相关挂载，目录、边界和分层策略变化才走完整重建。
 
 设置页的母目录配置栏走同一个写入路径：`boundary` 可以是具体目录、`$HOME` / `~` / `${HOME}`，或空字符串；非空值展开后必须是**已存在的目录**，否则拒绝保存并提示具体路径。`includeBoundary` 与 `boundary` 一起写入，其他全局字段（如 `mcpLazyLoading`）保持不变。
 
@@ -64,6 +66,8 @@ rank = 100 + (chain.length - 1 - levelIndex) * step + order
 
 `ProjectSkillProvider.list()` 使用 `filterSkillObservation()` 只过滤 `candidates`，数组仍返回数组，对象原样保留 `complete` 与其他字段。禁用名单不再永久缓存：有文档解析器时每次发现都从当前生效层重算，策略文件改动、`inherit` 或 `enable` 会在提供器下一次 `list()` 生效。
 
+上游 `SkillRegistry` 不缓存 `complete: false` 的发现结果：下一次 `snapshot()` / `list()` 会再次调用提供器，只有完整结果才进入缓存。因此一次暂时的技能根失败不会把整个会话的技能目录固定在失败状态；看板显示 `complete: false` 时也在提示这次结果会在下一次请求重试。
+
 ### 禁用作用范围
 
 `skills.disable` 按名称作用于当前会话的技能目录，而不只是 PMS 链候选。除主提供器过滤外，同一 Agent scope 还注册最低优先级的 `filesystem-pms-policy` 候选：
@@ -83,11 +87,21 @@ rank = 100 + (chain.length - 1 - levelIndex) * step + order
 
 总开关默认为开。开启时：
 
-1. 项目级 server 启动时不建立连接，索引来自 `$DSH_HOME/cache/dsh-pms/catalog/<server>.json`；没有缓存时只用 server 名和配置里的 `description`。
+1. 项目级 server 启动时不建立连接，索引来自 `$DSH_HOME/cache/dsh-pms/catalog/` 下按来源身份寻址的缓存；没有缓存时只用 server 名和配置里的 `description`。
 2. 首次调用 `mcp_search` 且命中某个 server/工具时，才在 Agent 下的隐藏 scope 连接它，连接成功后刷新缓存，并把定义克隆成 `tools.register(def, { when })` 的 agent-scope 注册；`when` 在下一步变为 true，原生 `mcp__<server>__<tool>` 带着完整参数 schema 出现。
 3. `mcp_search` 支持 `{ server: "name" }` 整组加载（类 Skill），也支持 `{ query: "关键词" }` 检索工具名/描述（类 Claude Tool Search）；`select:<name>` 精确选择，`*` 只列清单。
 4. profile 中已连接的官方 `mcp-client` 行若不在 `eagerServers`，会被 `ctx.tools.restrict({ deny })` 从 agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。`eagerServers` 中的 server 不遮蔽。被 `.dsh/pms.yml` 的 `mcp.disable` 命中的 profile server 则一律遮蔽（即使列在 `eagerServers`），也不会进入 `mcp_search` 索引或被克隆。
-5. 已解锁工具名按 session 写入 `plugin:dsh-pms/mcp-disclosure` 非 surface 记录；`--resume` 时读出并恢复克隆（项目级 server 会在后台重连）。
+5. 已解锁工具按 session 写入 `plugin:dsh-pms/mcp-disclosure` 非 surface 记录；`--resume` 时读出并恢复克隆（项目级 server 会在后台重连）。
+
+### 缓存与披露身份
+
+工具目录缓存是 **v3**：文件名是「清洗后的 server 名前缀 + 来源/配置摘要」，记录内同时保存 `serverName`、`kind`、`sourceIdentity`、`configHash` 和综合 `identity`。读取时任何一项与当前解析来源不一致就视为不存在，因此两个工作区的同名服务器、或替换了命令/URL 的同名行不会共享目录。`version: 1` / `2` 的旧 `<serverName>.json` 文件**不读取、不迁移**：它们没有来源绑定，信任旧格式会重新引入跨来源串目录。探测失败是同一记录上的独立状态，保留上次成功的 `tools`，只更新 `probeStatus` / `lastProbeAt` / `lastProbeError` / `lastProbeStage`；失败的首次探测也有 `ok: false` 的完整记录。
+
+会话披露是 **v2**：每条 `{ toolName, serverName, serverIdentity }`，`serverIdentity` 由规范来源和连接相关配置计算出的不可逆摘要。恢复时只有当前服务器身份与记录完全一致的工具才会被重连和授权；同名服务器被替换、工作目录切换到另一个来源或配置变化时，旧记录不会授权新来源，相关克隆也会撤销。v1 记录只有工具名，仍可解析和排查，但永不水合、不重连、不授权，需要用户重新通过 `mcp_search` 披露。
+
+### 固定常驻
+
+`progressive: false` 的服务器固定常驻；总开关关闭时所有项目级服务器也固定常驻。看板对这两种行禁用「延迟 / 常驻」按钮并显示「固定常驻」及具体原因，避免向不会生效的字段写入切换目标。其余行由 `mcpLazyLoading.enabled`、`eagerServers` 和每服务器 `progressive` 共同决定 `lazy` / `eager`。
 
 总开关关闭时，所有项目级 server 整装挂载，profile 行保持原样（仍受 `mcp.disable` 约束），不注册 `mcp_search`。
 
@@ -117,7 +131,7 @@ rank = 100 + (chain.length - 1 - levelIndex) * step + order
 
 ### MCP / 技能 / 提示词
 
-MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。技能 tab 顶部按结果来源显示来源条：活跃目录标「活跃 Agent 注册表（live）」并带会话 ID，手动目录标「手动目录扫描预览」并明确只扫描 dsh-pms 层链；`complete: false` 同时提示发现不完整。提示词 tab 展示每层命中的 `AGENTS.md`，并逐文件标出「纳入 / 截断 / 预算省略 / 已禁用 / 重复 / 超过源上限」以及实际写入字节；预算省略的文件不会再显示为已纳入。
+MCP tab 顶部有「MCP 延迟加载」总开关；开启时每行有「延迟 / 常驻」按钮，写入 `$DSH_HOME/pms.yml` 并即时热重载；`progressive: false` 或总开关关闭的行显示禁用的「固定常驻」。MCP 行的「探测」按钮会让该服务器连接一次、读回工具清单并写进缓存（只对项目级 `.dsh/mcp.yml` 的服务器可用；profile 里的行仍带未求值的 `!!js` 表达式，面板不重复实现求值）。工具列优先显示实时注册表数量，并同时给出缓存数量。MCP 与技能的「启用/禁用」开关写入最近的策略文件（该层已有 `.dsh/pms.yml` 就写它，否则在最近一层新建），面板会显示写入路径。所有写操作返回 `{ saved, apply, reloadError, snapshot }`：保存、应用和热重载分别展示，应用失败可直接「重试应用」。技能 tab 顶部按结果来源显示来源条：活跃目录标「活跃 Agent 注册表（live）」并带会话 ID，手动目录标「手动目录扫描预览」并明确只扫描 dsh-pms 层链；`complete: false` 同时提示发现不完整并说明下一次请求会重试。提示词 tab 展示每层命中的 `AGENTS.md`，并逐文件标出「纳入 / 截断 / 预算省略 / 已禁用 / 重复 / 超过源上限」以及实际写入字节；预算省略的文件不会再显示为已纳入。
 
 ## 状态
 
@@ -127,9 +141,20 @@ MCP 延迟加载在阶段 2 恢复：旧的逐服务器 `mcp__<server>__call` �
 
 阶段 3 补齐看板侧管理：母目录配置栏、继承与隔离 tab、`setBoundary` / `setLayerInherit` 两个写盘 RPC。技能链改为复用 `buildLayers()` 的生效层，`inherit: false` 由此对提示词、MCP、技能三类一致生效。
 
+阶段 7 完成发行关口：市场索引固定既有版本的 SHA 与发布时间，刷新前从目标提交读取并核对包名、版本和 DSH 范围；发布包只包含 `docs/DETAIL.md`，不含内部审查计划；CI 在六个平台/Node 组合上增加 tarball 安装验证，覆盖最低支持 DSH `0.2.2-rc.3` 与当前解析版本。
+
+## 排障
+
+- **配置保存后没生效**：先看看板写入回的 `apply.state` 与 `reloadError`。`saved: true` 只代表文件已落盘；`apply.failed` 可用「重试应用」重新应用，`reloadError` 表示热重载失败但文件保留。坏 YAML 不会被静默覆盖，需要先修复文件。
+- **MCP 工具不可见**：默认延迟模式启动时只有 `mcp_search`；首次命中后工具在下一步出现。`progressive: false`、`eagerServers` 或关闭总开关才是启动即常驻。profile 行的连接生命周期归官方 `mcp-client`，面板只展示遮蔽与工具计数。
+- **同名服务器切换后拿到旧工具**：v3 缓存按身份寻址，旧缓存不会匹配新来源；v2 披露记录也会在来源身份不一致时拒绝恢复。若只看到 v1 记录或旧缓存文件，重新探测/重新披露即可。
+- **技能发现不完整**：`complete: false` 表示至少一个根失败或 watcher 未就绪，健康根的结果仍会保留；注册表不缓存这次结果，下一次请求会重试。
+- **日志与文件**：DSH 日志默认在 `$DSH_HOME/logs/`；工具目录缓存在 `$DSH_HOME/cache/dsh-pms/catalog/`；全局设置是 `$DSH_HOME/pms.yml`，每层策略是 `.dsh/pms.yml`。
+
 ## 已知限制
 
-- profile 中官方 `mcp-client` 行的连接生命周期仍归 harness；延迟模式只遮蔽继承的工具并克隆定义，`eagerServers` 中的行保持常驻。
+- profile 中官方 `mcp-client` 行的连接生命周期仍归 harness；延迟模式只遮蔽继承的工具并克隆定义，`eagerServers` 或 `progressive: false` 中的行保持常驻。profile 行连接失败的详细原因由官方 `mcp-client` 记录，面板不重复实现其状态机。
+- v1/v2 工具目录缓存不迁移、不读取；v1 披露记录只保留可读性，恢复会话后需要重新披露。这是有意的来源安全边界，不是兼容性缺陷。
 - 面板不能探测 profile 行：那些行的配置还带未求值的 `!!js` 表达式，面板不重复实现 loader 的求值；工具数来自实时注册表与缓存。
 - 面板可改边界的 `boundary` / `includeBoundary` 与每层 `inherit`，但仍不支持新增或编辑服务器、技能与提示词内容。
 - `setBoundary` 只接受已存在的目录；想先配置一个尚未创建的母目录，需要先创建目录或在 `$DSH_HOME/pms.yml` 里手写。

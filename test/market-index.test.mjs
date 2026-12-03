@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { execFileSync, spawnSync } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const REFRESH_SCRIPT = resolve(ROOT, 'scripts/refresh-market-index.mjs')
 const readJson = (path) => JSON.parse(readFileSync(resolve(ROOT, path), 'utf8'))
 const readText = (path) => readFileSync(resolve(ROOT, path), 'utf8')
 
@@ -121,9 +133,161 @@ test('every version is a pinned, timestamped Git release', () => {
     }
     if (version.engines !== undefined) assert.equal(typeof version.engines.dsh, 'string')
   }
+  /* The source version may be one release ahead of the index: the index
+     update is a separate commit after the release commit. When the version is
+     already published, its metadata must still match package.json. */
   const current = plugin.versions.filter((entry) => entry.version === manifest.version)
-  assert.equal(current.length, 1, 'the current package version must be listed exactly once')
-  assert.equal(current[0].engines.dsh, manifest.engines.dsh)
+  assert.ok(current.length <= 1, 'the current package version may be listed at most once')
+  for (const version of current) assert.equal(version.engines.dsh, manifest.engines.dsh)
+})
+
+test('every published pin resolves to a commit whose package manifest matches the index', () => {
+  const git = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
+  for (const version of plugin.versions) {
+    const commit = git(['rev-parse', '--verify', `${version.source.commit}^{commit}`])
+    assert.equal(commit, version.source.commit, `${version.version} must pin an exact commit`)
+    assert.equal(git(['cat-file', '-t', commit]), 'commit')
+    assert.equal(
+      git(['merge-base', '--is-ancestor', commit, 'HEAD']).length,
+      0,
+      `${version.version} must pin a commit reachable from HEAD`
+    )
+    const target = JSON.parse(git(['show', `${commit}:package.json`]))
+    assert.equal(target.name, plugin.name, `${version.version} pins a different package name`)
+    assert.equal(target.version, version.version, `${version.version} pins a different package version`)
+    if (version.engines?.dsh !== undefined) {
+      assert.equal(target.engines?.dsh, version.engines.dsh, `${version.version} pins a different engines.dsh`)
+    }
+    for (const [name, range] of Object.entries(target.peerDependencies ?? {})) {
+      if (!name.startsWith('@deepseek-ai/dsh-')) continue
+      assert.equal(typeof range, 'string')
+      assert.ok(range.trim().length > 0, `${version.version} pins an empty ${name} peer range`)
+      if (version.engines?.dsh !== undefined) {
+        assert.equal(range, version.engines.dsh, `${version.version} pins ${name} outside the indexed DSH range`)
+      }
+    }
+  }
+})
+
+test('the refresh script refuses to move a release and keeps the same pin idempotent', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-pms-market-refresh-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'market'), { recursive: true })
+  const git = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+  const writeManifest = (version) => {
+    writeFileSync(join(root, 'package.json'), `${JSON.stringify({
+      name: 'dsh-pms',
+      version,
+      private: false,
+      repository: { type: 'git', url: 'git+https://github.com/wer1477/dsh-pms.git' },
+      engines: { dsh: '^0.2.2-rc.3' },
+      peerDependencies: {
+        '@deepseek-ai/dsh-scope': '^0.2.2-rc.3',
+        '@deepseek-ai/dsh-tools': '^0.2.2-rc.3'
+      }
+    }, null, 2)}\n`)
+  }
+  const writeIndex = (versions) => {
+    writeFileSync(join(root, 'market/index.json'), `${JSON.stringify({
+      format: 1,
+      title: { en: 'dsh-pms' },
+      plugins: [{ name: 'dsh-pms', versions }]
+    }, null, 2)}\n`)
+  }
+  const commit = (message) => {
+    git(['add', '-A'])
+    git(['commit', '-m', message, '--no-gpg-sign'])
+    return git(['rev-parse', 'HEAD'])
+  }
+  const run = (args) => spawnSync(process.execPath, [REFRESH_SCRIPT, '--root', root, ...args], {
+    cwd: root,
+    encoding: 'utf8'
+  })
+  const readIndex = () => JSON.parse(readFileSync(join(root, 'market/index.json'), 'utf8'))
+  const indexText = () => readFileSync(join(root, 'market/index.json'), 'utf8')
+  const versions = () => readIndex().plugins[0].versions
+
+  git(['init', '-b', 'main'])
+  git(['config', 'user.name', 'dsh-pms tests'])
+  git(['config', 'user.email', 'tests@example.invalid'])
+  git(['config', 'commit.gpgsign', 'false'])
+
+  writeManifest('0.2.0')
+  writeIndex([])
+  const release = commit('release 0.2.0')
+  const pinned = {
+    version: '0.2.0',
+    publishTimestamp: 1000,
+    source: { type: 'git', url: 'https://github.com/wer1477/dsh-pms.git', commit: release },
+    engines: { dsh: '^0.2.2-rc.3' }
+  }
+  writeIndex([pinned])
+  const indexCommit = commit('pin 0.2.0 in the market index')
+  assert.notEqual(indexCommit, release)
+  const before = indexText()
+
+  /* The same commit stays completely idempotent: no timestamp rewrite and no
+     byte change, even with a different --now. */
+  const unchanged = run(['--commit', release, '--now', '2000'])
+  assert.equal(unchanged.status, 0, unchanged.stderr)
+  assert.match(unchanged.stdout, /unchanged/u)
+  assert.equal(indexText(), before)
+  assert.deepEqual(versions()[0], pinned)
+
+  /* Another commit cannot take over a published version. */
+  writeFileSync(join(root, 'CHANGELOG.md'), 'unreleased work\n')
+  const moving = commit('unreleased work')
+  const refused = run(['--commit', moving, '--now', '2000'])
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, /cannot move/u)
+  assert.match(refused.stderr, /0\.2\.1/u)
+  assert.equal(indexText(), before)
+
+  /* A missing or non-commit revision is rejected before any write. */
+  const invalid = run(['--commit', 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'])
+  assert.equal(invalid.status, 1)
+  assert.match(invalid.stderr, /cannot resolve/u)
+  assert.equal(indexText(), before)
+
+  /* Publishing a new version adds one pin and leaves the old one untouched. */
+  writeManifest('0.2.1')
+  const newer = commit('release 0.2.1')
+  const targetMismatch = run(['--commit', moving])
+  assert.equal(targetMismatch.status, 1)
+  assert.match(targetMismatch.stderr, /is version/u)
+  assert.equal(indexText(), before)
+  const added = run(['--commit', newer, '--now', '3000'])
+  assert.equal(added.status, 0, added.stderr)
+  const updated = versions()
+  assert.deepEqual(updated[0], {
+    version: '0.2.1',
+    publishTimestamp: 3000,
+    source: { type: 'git', url: 'https://github.com/wer1477/dsh-pms.git', commit: newer },
+    engines: { dsh: '^0.2.2-rc.3' }
+  })
+  assert.deepEqual(updated[1], pinned)
+  const afterAdd = indexText()
+  const again = run(['--commit', newer, '--now', '4000'])
+  assert.equal(again.status, 0, again.stderr)
+  assert.match(again.stdout, /unchanged/u)
+  assert.equal(indexText(), afterAdd)
+
+  /* A target commit whose DSH peer ranges disagree with the release manifest is
+     not publishable, even when its name/version/engines agree. */
+  writeFileSync(join(root, 'README.md'), 'later work\n')
+  commit('later work')
+  const published = readFileSync(join(root, 'package.json'), 'utf8')
+  const drifted = JSON.parse(published)
+  drifted.peerDependencies['@deepseek-ai/dsh-tools'] = '^0.2.2-rc.4'
+  writeFileSync(join(root, 'package.json'), `${JSON.stringify(drifted, null, 2)}\n`)
+  const driftedCommit = commit('drift a peer range')
+  /* The working-tree manifest returns to the release metadata, so only the
+     target commit's peer range disagrees. */
+  writeFileSync(join(root, 'package.json'), published)
+  const peerMismatch = run(['--commit', driftedCommit])
+  assert.equal(peerMismatch.status, 1)
+  assert.match(peerMismatch.stderr, /peerDependencies|declares @deepseek-ai\/dsh-tools/u)
+  assert.equal(indexText(), afterAdd)
 })
 
 test('category, labels, and keywords are declared and well formed', () => {
@@ -167,7 +331,7 @@ test('package.json carries public distribution metadata and a safe files whiteli
     'cordis.patch.yml',
     'lib',
     'locale/*.json',
-    'docs',
+    'docs/DETAIL.md',
     'icon.svg',
     'README.md',
     'LICENSE'
@@ -181,6 +345,10 @@ test('package.json carries public distribution metadata and a safe files whiteli
       `files must exclude ${excluded}`
     )
   }
+  /* The internal review plan must never ship. Listing `docs` would include it,
+     so the whitelist must name the detail document instead. */
+  assert.equal(manifest.files.includes('docs'), false, 'files must not include the whole docs directory')
+  assert.equal(manifest.files.includes('docs/REPAIR-PLAN.md'), false, 'files must exclude the internal repair plan')
 
   const locale = readJson('locale/en.json')
   assert.ok(existsSync(resolve(ROOT, locale.meta.detail)))

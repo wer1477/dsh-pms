@@ -19,6 +19,7 @@
 - [跨平台支持](#跨平台支持)
 - [开发与测试](#开发与测试)
 - [市场索引维护](#市场索引维护)
+- [排障](#排障)
 - [License](#license)
 
 ## 功能
@@ -107,7 +108,7 @@ dsh plugin --profile headless add github:wer1477/dsh-pms
 npm 包名就是 `dsh-pms`。发布后可以按精确版本安装：
 
 ```sh
-dsh plugin --profile web add dsh-pms@0.2.0
+dsh plugin --profile web add dsh-pms@0.2.1
 ```
 
 `dsh plugin add` 会把参数转发给该 profile 目录里的包管理器；不要在 DSH 的安装目录里直接 `npm install`，否则插件不会登记到 profile。
@@ -134,7 +135,7 @@ mcpLazyLoading:
 | `mcpLazyLoading.enabled` | MCP 延迟加载总开关，默认 `true` |
 | `mcpLazyLoading.eagerServers` | 始终整装挂载、不隐藏的服务器名 |
 
-文件修改后热重载，无需重启 DSH。设置页顶部的母目录配置栏写入同一份文件。
+文件修改后热重载，无需重启 DSH。设置页顶部的母目录配置栏写入同一份文件。写入结果分三部分报告：`saved` 表示文件已落盘，`apply.state` 表示是否已应用到运行中的 Agent（`applied` / `applying` / `failed`），`reloadError` 只记录热重载失败。保存成功但应用失败时，设置页保留「重试应用」按钮；重试会重新应用失败的那一版配置，不需要再次修改文件。
 
 ### 每层策略 `.dsh/pms.yml`
 
@@ -211,8 +212,12 @@ mcpServers:
 1. **启动不连接**：项目级服务器不在启动时建立连接。`mcp_search` 的索引来自配置里的名称/描述和 `$DSH_HOME/cache/dsh-pms/catalog/` 下的工具目录缓存；没有缓存时只有名称与描述。
 2. **按需连接**：第一次命中某个服务器时，在 Agent 下的隐藏 scope 里连接它，刷新缓存，并把工具定义克隆成带 `when` 门控的注册项。下一步 `when` 变为 true，原生 `mcp__<server>__<tool>` 带着完整参数 schema 出现。
 3. **整组或精确加载**：可以按服务器整组加载，也可以按关键词或精确工具名加载。
-4. **profile 服务器**：官方 `mcp-client` 已连接的 profile 行，若不在 `eagerServers`，会被从 Agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。`eagerServers` 中的 server 不遮蔽；但被 `.dsh/pms.yml` 的 `mcp.disable` 命中的 profile server 一律遮蔽（即使也在 `eagerServers` 中），且不进入 `mcp_search` 索引。
-5. **会话恢复**：已解锁的工具名按 session 写入 `plugin:dsh-pms/mcp-disclosure` 非 surface 记录，`--resume` 时恢复；项目级服务器会在后台重连。
+4. **profile 服务器**：官方 `mcp-client` 已连接的 profile 行，若不在 `eagerServers`，会被从 Agent 视图遮蔽；授予时克隆原定义，执行仍委托原定义，`tools/pre-execute` 与 guard 照常生效。`eagerServers` 中的 server 不遮蔽；但被 `.dsh/pms.yml` 的 `mcp.disable` 命中的 profile server 一律遮蔽（即使也在 `eagerServers` 中），且不进入 `mcp_search` 索引。`progressive: false` 的服务器固定常驻；总开关关闭时所有项目级服务器也固定常驻。看板对这两种行显示禁用的「固定常驻」按钮并说明原因，不会发送无效的切换请求。
+5. **会话恢复**：已解锁的工具按 session 写入 `plugin:dsh-pms/mcp-disclosure` 非 surface 记录，`--resume` 时恢复；项目级服务器会在后台重连。
+
+工具目录缓存使用 **v3** 身份寻址格式：文件名由服务器名与来源/配置摘要组成，记录内也带同一身份、来源和配置指纹。读取时身份不匹配一律当作不存在；`version: 1` / `2` 的旧 `<serverName>.json` 缓存**不读取、不迁移**，因此旧缓存不会把另一个工作区或替换后的同名服务器目录带回来。探测失败是记录上的独立状态：`probeStatus`、`lastProbeAt`、`lastProbeError` 和 `lastProbeStage` 更新，上次成功目录继续可用。
+
+会话披露记录使用 **v2**：每条包含工具名、服务器名和由规范来源与连接相关配置算出的不可逆摘要。恢复时只恢复当前来源身份完全一致的工具；同名服务器被替换或工作目录切到另一个来源后，旧记录不会授权新来源，相关克隆也会撤销。v1 记录只有工具名，仍可读取和排查，但**不会**被恢复、重连或授权，用户需要重新用 `mcp_search` 披露一次。
 
 `mcp_search` 的输入形式：
 
@@ -245,12 +250,12 @@ mcpServers:
 
 | Tab | 能做什么 |
 |---|---|
-| **MCP** | 查看链上每个服务器、来源层、实时/缓存工具数；切换「延迟 / 常驻」；探测服务器并写入缓存；启用或禁用 |
+| **MCP** | 查看链上每个服务器、来源层、实时/缓存工具数；切换「延迟 / 常驻」；`progressive: false` 或总开关关闭时显示固定常驻；探测服务器并写入缓存；启用或禁用 |
 | **技能** | 查看每层贡献的技能与来源层；显示来自活跃 Agent 注册表的 live 结果，或手动目录的只读扫描预览；启用或禁用 |
 | **提示词** | 查看每层命中的 `AGENTS.md` / `CLAUDE.md`，逐文件显示「纳入 / 截断 / 预算省略」及实际字节 |
 | **继承与隔离** | 从近到远查看完整祖先链；标出隔离点与被截断层；按层「隔离此层 / 恢复继承」；把任意层设为母目录 |
 
-母目录配置栏支持直接编辑路径、保存、设为 `$HOME`、清空回退 `.git` 模式，以及切换 `includeBoundary`。保存前会校验路径存在；写入 `$DSH_HOME/pms.yml` 后立即热重载。所有写操作都会返回新快照，面板无需手动刷新。
+母目录配置栏支持直接编辑路径、保存、设为 `$HOME`、清空回退 `.git` 模式，以及切换 `includeBoundary`。保存前会校验路径存在；写入 `$DSH_HOME/pms.yml` 后立即热重载。所有写操作都会返回新快照，面板无需手动刷新。写入回包含 `saved`、`apply` 和 `reloadError`：配置已保存但应用失败时显示失败原因与「重试应用」，不会把保存成功误报成全部生效。模式切换只重建相关 MCP 挂载；目录、边界和分层策略变化才走完整重建。
 
 技能 tab 会标注结果的来源，避免把不同会话的技能混在一起：
 
@@ -261,7 +266,7 @@ mcpServers:
 
 - 路径统一走 `lib/platform.js`：`HOME` / `USERPROFILE` 回退、`DSH_HOME` 展开、Windows 盘符与大小写不敏感比较、`/` 与 `\` 混用、`realpath` 失败时回退到词法比较；边界、marker 和父链遍历统一使用规范路径，界面保留显示路径。
 - 缓存文件名会过滤 Windows 保留名（`CON`、`NUL`、`COM1` 等）与非法字符。
-- CI 在 `ubuntu-latest`、`macos-latest`、`windows-latest` × Node `22`、`24` 上运行全部测试与打包校验。
+- CI 在 `ubuntu-latest`、`macos-latest`、`windows-latest` × Node `22`、`24` 上运行全部测试、`npm pack` 清单校验，以及从 tarball 安装后针对最低支持 DSH `0.2.2-rc.3` 与当前解析版本的导入/层引擎验证。
 
 ## 开发与测试
 
@@ -269,10 +274,14 @@ mcpServers:
 npm install
 node --test
 npm pack --dry-run
+node scripts/verify-package-install.mjs   # 打包 + 两个 DSH 版本的隔离安装
+node scripts/verify-dsh-web.mjs           # 需要全局 dsh；启动隔离 Web 主机
 ```
 
-- `node --test` 运行 `test/*.test.mjs`，包括 `test/market-index.test.mjs` 对市场索引与分发包元数据的结构校验。
-- `npm pack --dry-run` 列出 tarball 内容；应只包含运行文件、`docs/`、`README.md` 与 `LICENSE`，不包含 `test/`、`DevLog/`、`market/`、`.github/`、`scripts/`。
+- `node --test` 运行 `test/*.test.mjs`，包括 `test/market-index.test.mjs` 对市场索引、已发布 SHA 与分发包元数据的校验。
+- `npm pack --dry-run` 列出 tarball 内容；应只包含运行文件、`docs/DETAIL.md`、`README.md` 与 `LICENSE`，不包含 `test/`、`DevLog/`、`market/`、`.github/`、`scripts/`，尤其不能包含内部审查计划 `docs/REPAIR-PLAN.md`。
+- `node scripts/verify-package-install.mjs` 会真实 `npm pack`，在临时目录分别安装最低支持 DSH `0.2.2-rc.3` 与当前 `node_modules` 解析版本，然后导入安装后的包并运行层引擎/MCP 解析冒烟测试。
+- `node scripts/verify-dsh-web.mjs` 使用独立的 `$DSH_HOME`、临时工作区和假 MCP 服务器启动隔离 Web 主机，验证真实 HTTP/RPC、双向模式切换、超时、Agent 退出和会话恢复。脚本需要本机 `dsh` 与网络安装 profile 依赖。
 - 浏览器半包 `client.js` 是手写 ESM，不需要构建；修改后重新加载 DSH 即可。
 
 目录结构：
@@ -284,7 +293,7 @@ dsh-pms/
 ├── cordis.patch.yml          # bundle patch
 ├── lib/                      # 层引擎、提示词、MCP、技能、面板
 ├── locale/                   # en / zh 元数据
-├── docs/DETAIL.md            # 详细行为与已知限制
+├── docs/DETAIL.md            # 详细行为与已知限制（唯一发布的 docs 文件）
 ├── market/index.json         # DSH 插件市场 format 1 索引
 ├── scripts/                  # 维护脚本（不发布到 npm）
 ├── test/                     # node --test
@@ -299,9 +308,20 @@ dsh-pms/
 npm run market:refresh
 ```
 
-脚本会读取 `package.json` 的 `version` / `engines.dsh` 和 `git rev-parse HEAD`，刷新索引里的 `version`、`publishTimestamp`、`engines.dsh` 与 Git `commit`，然后提交更新后的索引。
+脚本会读取 `package.json` 的 `version` / `engines.dsh` 和默认的 `git rev-parse HEAD`，为目标提交抓取 `package.json`，核对包名、版本、`engines.dsh` 与 DSH `peerDependencies` 范围和当前发布清单一致后，才把 `version`、`publishTimestamp`、`engines.dsh` 与 Git `commit` 写入索引。用 `--commit <rev>` 可以显式指定发布提交。
+
+**已发布版本不可移动**：同一版本再次刷新时，如果索引里的 SHA 与目标提交相同，脚本保持完全幂等（不改时间戳、不重写文件）；如果指向不同提交，脚本拒绝并提示升级版本号（例如 `0.2.0` 的修复应发布 `0.2.1`）。因此发行修复的流程是：先升级 `package.json` 版本并提交源码，再对那个提交运行刷新，最后单独提交索引更新。
 
 Git 提交无法包含自身 SHA，所以刚提交的索引总是指向它之前的提交；这是市场索引的正常约束，不是缺少文件。刷新后重新提交即可让索引指向包含发布内容的提交。
+
+## 排障
+
+- **保存了但运行中的会话没变化**：看板写入回包含 `saved`、`apply` 和 `reloadError`。`apply.state: failed` 会显示原因和「重试应用」；`reloadError` 只表示热重载失败，配置文件本身已保存。
+- **MCP 工具没有出现**：默认延迟加载，启动时只有 `mcp_search`。用 `mcp_search` 命中服务器后，原生 `mcp__<server>__<tool>` 在下一步才可见。`progressive: false` 或总开关关闭的服务器本来就直接常驻。
+- **旧缓存看起来没生效**：v1/v2 目录缓存不会被读取；v3 缓存按服务器身份寻址。更换命令、URL、工作区或同名服务器后，旧缓存不会匹配新来源，重新探测即可生成新记录。
+- **恢复会话后旧工具不可用**：v1 披露记录不携带来源，必须重新披露；v2 记录只恢复来源身份仍然一致的工具。服务器配置或工作区改变后这是预期行为。
+- **技能列表提示发现不完整**：上游提供器返回 `{ candidates, complete: false }` 时，健康根里的技能仍会显示，注册表不会缓存这次结果，会在下一次请求重试；看板会明确标注。
+- **看板来源**：技能 tab 的「live」来自活跃 Agent 注册表，「预览」只读扫描 dsh-pms 层链，不代表当前会话实际可调用技能。日志与缓存默认位于 `$DSH_HOME/logs/` 与 `$DSH_HOME/cache/dsh-pms/catalog/`。
 
 ## License
 

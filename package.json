@@ -1,6 +1,6 @@
 {
   "name": "dsh-pms",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Layered instructions, MCP servers and skills for the DeepSeek Harness: one ancestor chain, one settings panel.",
   "license": "MIT",
@@ -37,7 +37,7 @@
     "cordis.patch.yml",
     "lib",
     "locale/*.json",
-    "docs",
+    "docs/DETAIL.md",
     "icon.svg",
     "README.md",
     "LICENSE"
