@@ -4,11 +4,26 @@
 
 ## 功能
 
-- **提示词**：把 `AGENTS.md` / `CLAUDE.md` 的祖先层（boundary → 上游项目根之上）注入 system prompt。
+- **提示词**：把 `AGENTS.md` / `CLAUDE.md` 的祖先层（boundary → 上游项目根之上）注入 system prompt；`inherit: false` 同样截断该目录之上由 dsh-pms 负责的提示词段。
 - **MCP**：读取 `.dsh/mcp.yml` 链，按近层覆盖合并；每个服务器整装挂载，工具原样注册给 Agent。
 - **技能**：继承 `.dsh/skills` 与 `.agents/skills` 的祖先链，近层同名覆盖远层。
 - **策略**：每层可放 `.dsh/pms.yml`，控制 `inherit`、`order`、`disable`/`enable`。
+- **全局配置**：`$DSH_HOME/pms.yml` 覆盖 boundary / includeBoundary / MCP 懒加载字段，修改后热重载。
 - **设置页**：「分层配置」section，三个 tab，每行末尾标出来源层。
+
+## 全局配置
+
+`$DSH_HOME/pms.yml`（默认 `~/.dsh/pms.yml`）保存机器级设置，不随仓库移动：
+
+```yaml
+boundary: "$HOME"       # 显式空字符串 = 只用 .git marker 模式
+includeBoundary: false
+mcpLazyLoading:          # 为后续阶段预留
+  enabled: true
+  eagerServers: []
+```
+
+优先级：文件里显式出现的字段 > Cordis `Config` > 内置默认值。`boundary: ""` 会覆盖 profile 里的 `$HOME`，用于关闭 boundary 模式。文件缺失或坏掉时回退到 `Config`；写入会保留未知字段并原子替换。运行中修改该文件，dsh-pms 会重新解析、广播 `pms/config-changed` 并重挂载所有活跃 Agent，无需重启 DSH。
 
 ## 设置页
 

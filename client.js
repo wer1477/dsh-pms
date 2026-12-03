@@ -124,7 +124,11 @@ window.__ModuleLoader__.load({
     /** Short path for a level badge. */
     function shortPath(path) {
       if (typeof path !== 'string') return '?';
-      const home = path.startsWith('/home/') ? path.replace(/^\/home\/[^/]+/, '~') : path;
+      const home = path
+        .replace(/^\/home\/[^/]+/, '~')
+        .replace(/^\/Users\/[^/]+/, '~')
+        .replace(/^[A-Za-z]:\\Users\\[^\\/]+/i, '~')
+        .replace(/^[A-Za-z]:\/Users\/[^/]+/i, '~');
       return home.length > 28 ? `…${home.slice(-27)}` : home;
     }
 

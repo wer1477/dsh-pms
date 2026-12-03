@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { applyPolicy, collectMcpServers, mergeServerLevels, normalizeServers } from '../lib/mcp.js'
 
+const ROOT = resolve(tmpdir(), 'dsh-pms-tests', 'mcp')
+const A = join(ROOT, 'a')
+const B = join(A, 'b')
 const parseYaml = (text) => JSON.parse(text)
 
 test('a native list is normalized as-is', () => {
@@ -43,26 +48,30 @@ test('unusable documents throw with the source path', () => {
 })
 
 test('mergeServerLevels keeps the nearest declaration and records the shadowed one', () => {
+  const far = join(A, 'mcp.yml')
+  const near = join(B, 'mcp.yml')
   const merged = mergeServerLevels([
-    { path: '/a/mcp.yml', entries: [{ serverName: 'x', config: { from: 'far' } }] },
-    { path: '/a/b/mcp.yml', entries: [{ serverName: 'x', config: { from: 'near' } }, { serverName: 'y', config: {} }] }
+    { path: far, entries: [{ serverName: 'x', config: { from: 'far' } }] },
+    { path: near, entries: [{ serverName: 'x', config: { from: 'near' } }, { serverName: 'y', config: {} }] }
   ])
   assert.deepEqual(merged.entries.map((entry) => [entry.serverName, entry.config.from, entry.sourcePath]), [
-    ['x', 'near', '/a/b/mcp.yml'],
-    ['y', undefined, '/a/b/mcp.yml']
+    ['x', 'near', near],
+    ['y', undefined, near]
   ])
-  assert.deepEqual(merged.shadowed, [{ serverName: 'x', older: '/a/mcp.yml', newer: '/a/b/mcp.yml' }])
+  assert.deepEqual(merged.shadowed, [{ serverName: 'x', older: far, newer: near }])
 })
 
 test('collectMcpServers reads one file per level and merges it', () => {
+  const far = join(A, 'mcp.yml')
+  const near = join(B, 'mcp.yml')
   const text = {
-    '/a/mcp.yml': JSON.stringify({ servers: { x: { command: 'far' } } }),
-    '/a/b/mcp.yml': JSON.stringify({ servers: { x: { command: 'near' } } })
+    [far]: JSON.stringify({ servers: { x: { command: 'far' } } }),
+    [near]: JSON.stringify({ servers: { x: { command: 'near' } } })
   }
   const probe = { readText: (path) => text[path] }
   const levels = [
-    { id: '/a', depth: 1, contributions: { mcp: [{ path: '/a/mcp.yml' }] } },
-    { id: '/a/b', depth: 0, contributions: { mcp: [{ path: '/a/b/mcp.yml' }] } }
+    { id: A, depth: 1, contributions: { mcp: [{ path: far }] } },
+    { id: B, depth: 0, contributions: { mcp: [{ path: near }] } }
   ]
   const collected = collectMcpServers(levels, { probe, parseYaml })
   assert.equal(collected.entries[0].config.command, 'near')
@@ -75,24 +84,26 @@ test('collectMcpServers warns about an unreadable or malformed file', () => {
       throw new Error('denied')
     }
   }
-  const levels = [{ id: '/a', depth: 0, contributions: { mcp: [{ path: '/a/mcp.yml' }] } }]
+  const levels = [{ id: A, depth: 0, contributions: { mcp: [{ path: join(A, 'mcp.yml') }] } }]
   const collected = collectMcpServers(levels, { probe, parseYaml })
   assert.equal(collected.entries.length, 0)
   assert.match(collected.warnings[0], /cannot be read/)
 })
 
 test('applyPolicy withholds disabled servers and keeps the level of each survivor', () => {
+  const far = join(A, 'mcp.yml')
+  const near = join(B, 'mcp.yml')
   const entries = [
-    { serverName: 'arxiv', config: {}, sourcePath: '/a/mcp.yml' },
-    { serverName: 'paper-search', config: {}, sourcePath: '/a/b/mcp.yml' }
+    { serverName: 'arxiv', config: {}, sourcePath: far },
+    { serverName: 'paper-search', config: {}, sourcePath: near }
   ]
   const levels = [
-    { id: '/a', depth: 1, contributions: { mcp: [{ path: '/a/mcp.yml' }] } },
-    { id: '/a/b', depth: 0, contributions: { mcp: [{ path: '/a/b/mcp.yml' }] } }
+    { id: A, depth: 1, contributions: { mcp: [{ path: far }] } },
+    { id: B, depth: 0, contributions: { mcp: [{ path: near }] } }
   ]
   const applied = applyPolicy(entries, levels, ['arxiv'])
   assert.deepEqual(applied.disabled, ['arxiv'])
   assert.deepEqual(applied.servers.map((server) => [server.serverName, server.layer, server.layerDepth]), [
-    ['paper-search', '/a/b', 0]
+    ['paper-search', B, 0]
   ])
 })

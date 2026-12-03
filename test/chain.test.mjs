@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { expandBoundary, isStrictlyInside, projectChain, projectRootOf, uncoveredDirectories } from '../lib/chain.js'
+
+/* Build paths with `join` so the same suite runs on POSIX and Windows. The
+   directories do not need to exist: the probe answers explicitly and the path
+   helpers fall back to `path.resolve` on ENOENT. */
+const ROOT = resolve(tmpdir(), 'dsh-pms-tests', 'chain')
+const HOME = join(ROOT, 'home', 'u')
+const AI = join(HOME, 'AI')
+const PROJECTS = join(AI, 'projects')
+const PROJECT = join(PROJECTS, 'p')
+const SRC = join(PROJECT, 'src')
 
 /** Build a probe answering from explicit sets. */
 function probeFrom({ files = [], dirs = [], text = {} } = {}) {
@@ -17,98 +29,103 @@ function probeFrom({ files = [], dirs = [], text = {} } = {}) {
 }
 
 test('expandBoundary understands ~, $HOME and absolute paths', () => {
-  const env = { HOME: '/home/u' }
-  assert.equal(expandBoundary('$HOME', env), '/home/u')
-  assert.equal(expandBoundary('${HOME}', env), '/home/u')
-  assert.equal(expandBoundary('~/AI', env), '/home/u/AI')
-  assert.equal(expandBoundary('/srv/root', env), '/srv/root')
+  const env = { HOME }
+  assert.equal(expandBoundary('$HOME', env), resolve(HOME))
+  assert.equal(expandBoundary('${HOME}', env), resolve(HOME))
+  assert.equal(expandBoundary('~/AI', env), resolve(join(HOME, 'AI')))
+  assert.equal(expandBoundary(join(ROOT, 'srv', 'root'), env), resolve(join(ROOT, 'srv', 'root')))
   assert.equal(expandBoundary('', env), undefined)
   assert.equal(expandBoundary(undefined, env), undefined)
 })
 
+test('expandBoundary falls back to USERPROFILE when HOME is empty', () => {
+  assert.equal(expandBoundary('~/AI', { HOME: '', USERPROFILE: HOME }), resolve(join(HOME, 'AI')))
+})
+
 test('isStrictlyInside excludes the boundary itself', () => {
-  assert.equal(isStrictlyInside('/home/u/AI', '/home/u'), true)
-  assert.equal(isStrictlyInside('/home/u', '/home/u'), false)
-  assert.equal(isStrictlyInside('/home/v', '/home/u'), false)
+  assert.equal(isStrictlyInside(join(HOME, 'AI'), HOME), true)
+  assert.equal(isStrictlyInside(HOME, HOME), false)
+  assert.equal(isStrictlyInside(join(ROOT, 'home', 'v'), HOME), false)
 })
 
 test('a boundary chain runs from below the boundary down to cwd', () => {
-  const chain = projectChain('/home/u/AI/projects/p', {
+  const chain = projectChain(join(HOME, 'AI', 'projects', 'p'), {
     boundary: '$HOME',
-    env: { HOME: '/home/u' },
+    env: { HOME },
     probe: probeFrom()
   })
-  assert.deepEqual(chain, ['/home/u/AI', '/home/u/AI/projects', '/home/u/AI/projects/p'])
+  assert.deepEqual(chain, [join(HOME, 'AI'), join(HOME, 'AI', 'projects'), join(HOME, 'AI', 'projects', 'p')])
 })
 
 test('includeBoundary adds the boundary itself', () => {
-  const chain = projectChain('/home/u/AI/p', {
+  const chain = projectChain(join(HOME, 'AI', 'p'), {
     boundary: '$HOME',
     includeBoundary: true,
-    env: { HOME: '/home/u' },
+    env: { HOME },
     probe: probeFrom()
   })
-  assert.deepEqual(chain, ['/home/u', '/home/u/AI', '/home/u/AI/p'])
+  assert.deepEqual(chain, [HOME, join(HOME, 'AI'), join(HOME, 'AI', 'p')])
 })
 
 test('maxDepth caps the parent directories above cwd', () => {
-  const chain = projectChain('/home/u/AI/projects/p', {
+  const chain = projectChain(join(HOME, 'AI', 'projects', 'p'), {
     boundary: '$HOME',
     maxDepth: 1,
-    env: { HOME: '/home/u' },
+    env: { HOME },
     probe: probeFrom()
   })
-  assert.deepEqual(chain, ['/home/u/AI/projects', '/home/u/AI/projects/p'])
+  assert.deepEqual(chain, [join(HOME, 'AI', 'projects'), join(HOME, 'AI', 'projects', 'p')])
 })
 
 test('without a boundary the walk stops at the nearest root marker', () => {
-  const chain = projectChain('/home/u/AI/projects/p/src', {
-    probe: probeFrom({ dirs: ['/home/u/AI/projects/p/.git'] })
+  const chain = projectChain(SRC, {
+    probe: probeFrom({ dirs: [join(PROJECT, '.git')] })
   })
-  assert.deepEqual(chain, ['/home/u/AI/projects/p', '/home/u/AI/projects/p/src'])
+  assert.deepEqual(chain, [PROJECT, SRC])
 })
 
 test('without a marker the chain degrades to the working directory', () => {
-  const chain = projectChain('/home/u/AI/projects/p', { probe: probeFrom() })
-  assert.deepEqual(chain, ['/home/u/AI/projects/p'])
+  const chain = projectChain(PROJECT, { probe: probeFrom() })
+  assert.deepEqual(chain, [PROJECT])
 })
 
 test('an empty marker list makes the walk depth-bounded only', () => {
-  const chain = projectChain('/home/u/AI/p', { rootMarkers: [], maxDepth: 2, probe: probeFrom() })
-  assert.deepEqual(chain, ['/home/u', '/home/u/AI', '/home/u/AI/p'])
+  const chain = projectChain(join(HOME, 'AI', 'p'), { rootMarkers: [], maxDepth: 2, probe: probeFrom() })
+  assert.deepEqual(chain, [HOME, join(HOME, 'AI'), join(HOME, 'AI', 'p')])
 })
 
 test('a boundary that does not contain cwd never widens discovery', () => {
-  const chain = projectChain('/srv/app', {
+  const app = join(ROOT, 'srv', 'app')
+  const chain = projectChain(app, {
     boundary: '$HOME',
-    env: { HOME: '/home/u' },
-    probe: probeFrom({ dirs: ['/srv/app/.git'] })
+    env: { HOME },
+    probe: probeFrom({ dirs: [join(app, '.git')] })
   })
-  assert.deepEqual(chain, ['/srv/app'])
+  assert.deepEqual(chain, [app])
 })
 
 test('projectRootOf finds the nearest marker', () => {
-  const root = projectRootOf('/home/u/AI/projects/p/src', {
-    probe: probeFrom({ dirs: ['/home/u/AI/.git', '/home/u/AI/projects/p/.git'] })
+  const root = projectRootOf(SRC, {
+    probe: probeFrom({ dirs: [join(AI, '.git'), join(PROJECT, '.git')] })
   })
-  assert.equal(root, '/home/u/AI/projects/p')
-  assert.equal(projectRootOf('/home/u/x', { probe: probeFrom() }), undefined)
+  assert.equal(root, PROJECT)
+  assert.equal(projectRootOf(join(HOME, 'x'), { probe: probeFrom() }), undefined)
 })
 
 test('uncoveredDirectories returns the levels above the shipped project root', () => {
-  const directories = uncoveredDirectories('/home/u/AI/projects/p/src', {
+  const directories = uncoveredDirectories(SRC, {
     boundary: '$HOME',
-    env: { HOME: '/home/u' },
-    probe: probeFrom({ dirs: ['/home/u/AI/projects/p/.git'] })
+    env: { HOME },
+    probe: probeFrom({ dirs: [join(PROJECT, '.git')] })
   })
-  assert.deepEqual(directories, ['/home/u/AI', '/home/u/AI/projects'])
+  assert.deepEqual(directories, [AI, PROJECTS])
 })
 
 test('uncoveredDirectories is empty when the project root sits at the boundary', () => {
-  const directories = uncoveredDirectories('/home/u/AI', {
+  const directories = uncoveredDirectories(AI, {
     boundary: '$HOME',
-    env: { HOME: '/home/u' },
-    probe: probeFrom({ dirs: ['/home/u/AI/.git'] })
+    env: { HOME },
+    probe: probeFrom({ dirs: [join(AI, '.git')] })
   })
   assert.deepEqual(directories, [])
 })

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { mergePolicies, parsePolicy } from '../lib/policy.js'
+
+const ROOT = resolve(tmpdir(), 'dsh-pms-tests', 'policy')
+const FAR = join(ROOT, 'pms.yml')
+const NEAR = join(ROOT, 'b', 'pms.yml')
 
 test('an empty document yields every knob unset', () => {
   const { policy, warnings } = parsePolicy(undefined, { filePath: 'x.yml' })
@@ -48,9 +54,9 @@ test('a non-mapping document is ignored with one warning', () => {
 })
 
 test('a nearer disable adds to a farther one and enable cancels it', () => {
-  const far = { path: '/a/pms.yml', policy: parsePolicy({ mcp: { disable: ['arxiv', 'exa'] } }).policy }
+  const far = { path: FAR, policy: parsePolicy({ mcp: { disable: ['arxiv', 'exa'] } }).policy }
   const near = {
-    path: '/a/b/pms.yml',
+    path: NEAR,
     policy: parsePolicy({ mcp: { disable: ['tavily'], enable: ['exa'] }, order: 2 }).policy
   }
   const { effective, warnings } = mergePolicies([far, near])
@@ -61,16 +67,16 @@ test('a nearer disable adds to a farther one and enable cancels it', () => {
 })
 
 test('a nearer level overrides scalar knobs only when it declares them', () => {
-  const far = { path: '/a/pms.yml', policy: parsePolicy({ order: 3, instructions: { disable: true } }).policy }
-  const near = { path: '/a/b/pms.yml', policy: parsePolicy({ order: 7 }).policy }
+  const far = { path: FAR, policy: parsePolicy({ order: 3, instructions: { disable: true } }).policy }
+  const near = { path: NEAR, policy: parsePolicy({ order: 7 }).policy }
   const { effective } = mergePolicies([far, near])
   assert.equal(effective.instructions.disable, true)
   assert.equal(effective.order, 7)
 })
 
 test('a nearer enable cannot resurrect a farther list entry it never mentions', () => {
-  const far = { path: '/a/pms.yml', policy: parsePolicy({ skills: { disable: ['x', 'y'] } }).policy }
-  const near = { path: '/a/b/pms.yml', policy: parsePolicy({ skills: { enable: ['x'] } }).policy }
+  const far = { path: FAR, policy: parsePolicy({ skills: { disable: ['x', 'y'] } }).policy }
+  const near = { path: NEAR, policy: parsePolicy({ skills: { enable: ['x'] } }).policy }
   const { effective } = mergePolicies([far, near])
   assert.deepEqual(effective.skills.disable, ['y'])
 })

@@ -16,6 +16,7 @@
  */
 import z from '@deepseek-ai/schemastery'
 import { nodeProbe } from './lib/chain.js'
+import { globalConfigPath, resolveEffectiveConfig, watchGlobalConfig } from './lib/global-config.js'
 import { createInstructionsMount } from './lib/instructions.js'
 import { applyPolicy, collectMcpServers } from './lib/mcp.js'
 import { createMcpMount } from './lib/mcp-mount.js'
@@ -50,6 +51,12 @@ export const Config = z.object({
   rootMarkers: z.array(String).default([...DEFAULT_ROOT_MARKERS]),
   maxDepth: z.number().default(DEFAULT_MAX_DEPTH),
   includeBoundary: z.boolean().default(false),
+  mcpLazyLoading: z
+    .object({
+      enabled: z.boolean().default(true),
+      eagerServers: z.array(String).default([])
+    })
+    .default({}),
   agents: z.string().default('all'),
   policyFiles: z.array(String).default([...DEFAULT_POLICY_FILES]),
   mcpFiles: z.array(String).default([...DEFAULT_MCP_FILES]),
@@ -76,6 +83,12 @@ export function resolveSettings(config = {}) {
     rootMarkers: config?.rootMarkers ?? [...DEFAULT_ROOT_MARKERS],
     maxDepth: config?.maxDepth ?? DEFAULT_MAX_DEPTH,
     includeBoundary: config?.includeBoundary === true,
+    mcpLazyLoading: {
+      enabled: config?.mcpLazyLoading?.enabled !== false,
+      eagerServers: Array.isArray(config?.mcpLazyLoading?.eagerServers)
+        ? config.mcpLazyLoading.eagerServers.filter((name) => typeof name === 'string' && name.trim().length > 0).map((name) => name.trim())
+        : []
+    },
     agents: config?.agents === 'root' ? 'root' : 'all',
     policyFiles: config?.policyFiles ?? [...DEFAULT_POLICY_FILES],
     mcpFiles: config?.mcpFiles ?? [...DEFAULT_MCP_FILES],
@@ -97,7 +110,22 @@ export function resolveSettings(config = {}) {
  * @param config - plugin configuration; every field is optional.
  */
 export async function apply(ctx, config = {}) {
-  const settings = resolveSettings(config)
+  let effective
+  try {
+    effective = resolveEffectiveConfig(config)
+  } catch (error) {
+    ctx.logger.warn(`dsh-pms: global configuration unavailable: ${messageOf(error)}`)
+    effective = fallbackEffectiveConfig(config)
+  }
+  const settings = resolveSettings({
+    ...config,
+    boundary: effective.boundary,
+    includeBoundary: effective.includeBoundary,
+    mcpLazyLoading: effective.mcpLazyLoading
+  })
+  settings.globalConfig = effective
+  settings.env = process.env
+  for (const warning of effective.warnings ?? []) ctx.logger.warn(`dsh-pms: ${warning}`)
   const line = `loaded (boundary=${settings.boundary || '(unset)'})`
   ctx.logger.info(`dsh-pms: ${line}`)
   /* A one-shot run (headless) shows no logger output, so a debug profile also
@@ -109,19 +137,19 @@ export async function apply(ctx, config = {}) {
   let parseDocument
   try {
     const yaml = await loadYaml()
-    parseDocument = (text, path) => (/\\.json$/i.test(path) ? JSON.parse(text) : yaml.parse(text))
+    parseDocument = (text, path) => (/\.json$/i.test(path) ? JSON.parse(text) : yaml.parse(text))
   } catch (error) {
     ctx.logger.warn(`dsh-pms: ${messageOf(error)}; only JSON configuration will be read`)
     trace(`yaml unavailable: ${messageOf(error)}`)
     parseDocument = (text, path) => {
-      if (!/\\.json$/i.test(path)) throw new Error('YAML support is unavailable')
+      if (!/\.json$/i.test(path)) throw new Error('YAML support is unavailable')
       return JSON.parse(text)
     }
   }
+  settings.parseDocument = parseDocument
   /* The panel remote is mounted once on the host plane; it resolves the
      directory from the requested argument or the most recent live session. */
   ctx.plugin(PmsPanelGateway, { settings, parseDocument })
-  settings.parseDocument = parseDocument
   const workingDirectory = ctx.get('workingDirectory')
   /** Live per-Agent mounts, disposed with their Agent. */
   const mounted = new Map()
@@ -129,6 +157,20 @@ export async function apply(ctx, config = {}) {
   const liveAgents = new Map()
   /** Serialized remounts per Agent. */
   const remounting = new Map()
+
+  /** Options shared by every layer-engine call in this mount. */
+  const layerOptions = () => ({
+    boundary: settings.boundary,
+    rootMarkers: settings.rootMarkers,
+    maxDepth: settings.maxDepth,
+    includeBoundary: settings.includeBoundary,
+    policyFiles: settings.policyFiles,
+    mcpFiles: settings.mcpFiles,
+    skillDirs: settings.skillDirs,
+    probe,
+    parseDocument,
+    env: process.env
+  })
 
   /**
    * Resolve the layered configuration and mount the three adapters for one Agent.
@@ -138,10 +180,22 @@ export async function apply(ctx, config = {}) {
     if (settings.agents === 'root' && isChildAgent(agent)) return
     const cwd = effectiveWorkingDirectory(workingDirectory, agent.session)
     const fibers = []
+    let snapshot
+    if (typeof cwd === 'string' && cwd.length > 0) {
+      try {
+        snapshot = buildLayers(cwd, layerOptions())
+        for (const warning of snapshot.warnings) trace(warning)
+      } catch (error) {
+        ctx.logger.warn(`dsh-pms: session ${agent.session.id} has no layer snapshot: ${messageOf(error)}`)
+        trace(`session ${agent.session.id} layer snapshot failed: ${messageOf(error)}`)
+      }
+    }
     if (settings.instructions.enabled) {
       fibers.push(
         agent.ctx.plugin(
           createInstructionsMount(settings, {
+            layers: snapshot?.layers,
+            disabled: snapshot?.effective.instructions.disable === true,
             onDiagnostics: ({ cwd: resolved, directories, files, rendered }) => {
               trace(`session ${agent.session.id} instructions cwd=${resolved} levels=${directories.length} files=${files.length} bytes=${rendered.text.length}`)
             }
@@ -150,20 +204,8 @@ export async function apply(ctx, config = {}) {
       )
     }
     fibers.push(agent.ctx.plugin(createSkillsMount(settings)))
-    if (typeof cwd === 'string' && cwd.length > 0) {
+    if (snapshot !== undefined) {
       try {
-        const snapshot = buildLayers(cwd, {
-          boundary: settings.boundary,
-          rootMarkers: settings.rootMarkers,
-          maxDepth: settings.maxDepth,
-          includeBoundary: settings.includeBoundary,
-          policyFiles: settings.policyFiles,
-          mcpFiles: settings.mcpFiles,
-          skillDirs: settings.skillDirs,
-          probe,
-          parseDocument
-        })
-        for (const warning of snapshot.warnings) trace(warning)
         const collected = collectMcpServers(snapshot.layers, {
           probe,
           parseYaml: (text) => parseDocument(text, 'inline.yml'),
@@ -239,11 +281,92 @@ export async function apply(ctx, config = {}) {
       })
     }
   })
+
+  /* `$DSH_HOME/pms.yml` is written by the user (or a later phase of the panel),
+     so a change must take effect without restarting DSH: recompute the effective
+     configuration, notify listeners and remount every live Agent. Remounts are
+     serialized per Agent, so a burst of file events cannot interleave. */
+  let reloading = Promise.resolve()
+  const reload = () => {
+    reloading = reloading
+      .then(() => {
+        const next = resolveEffectiveConfig(config)
+        for (const warning of next.warnings ?? []) ctx.logger.warn(`dsh-pms: ${warning}`)
+        if (sameEffectiveConfig(settings.globalConfig, next)) return
+        settings.boundary = next.boundary
+        settings.includeBoundary = next.includeBoundary
+        settings.mcpLazyLoading = next.mcpLazyLoading
+        settings.globalConfig = next
+        const message = `global configuration reloaded (boundary=${next.boundary || '(unset)'})`
+        ctx.logger.info(`dsh-pms: ${message}`)
+        trace(message)
+        try {
+          ctx.emit('pms/config-changed', { config: next, settings })
+        } catch (error) {
+          trace(`config listeners failed: ${messageOf(error)}`)
+        }
+        for (const agent of [...liveAgents.values()]) void remount(agent)
+      })
+      .catch((error) => {
+        ctx.logger.warn(`dsh-pms: global configuration reload failed: ${messageOf(error)}`)
+      })
+    return reloading
+  }
+  const watcher = settings.watch
+    ? watchGlobalConfig(process.env, reload, {
+        onError: (error) => ctx.logger.warn(`dsh-pms: global configuration watch failed: ${messageOf(error)}`)
+      })
+    : undefined
+
   ctx.effect(() => () => {
+    watcher?.close()
     mounted.clear()
     liveAgents.clear()
     remounting.clear()
   }, 'pms.lifecycle')
+}
+
+/**
+ * Built-in fallback when the global configuration cannot even be read.
+ * @param config - Cordis plugin configuration.
+ * @returns The shape `resolveEffectiveConfig` normally produces.
+ */
+function fallbackEffectiveConfig(config) {
+  const lazy = config?.mcpLazyLoading
+  return {
+    boundary: typeof config?.boundary === 'string' ? config.boundary : '',
+    includeBoundary: config?.includeBoundary === true,
+    mcpLazyLoading: {
+      enabled: lazy?.enabled !== false,
+      eagerServers: Array.isArray(lazy?.eagerServers)
+        ? lazy.eagerServers.filter((name) => typeof name === 'string' && name.trim().length > 0).map((name) => name.trim())
+        : []
+    },
+    sources: {
+      boundary: 'plugin',
+      includeBoundary: 'plugin',
+      mcpLazyLoading: { enabled: 'plugin', eagerServers: 'plugin' }
+    },
+    path: globalConfigPath(process.env),
+    exists: false,
+    warnings: []
+  }
+}
+
+/**
+ * Whether two effective configurations differ in a field a mount consumes.
+ * @param left - previous effective configuration.
+ * @param right - reloaded effective configuration.
+ * @returns True when a remount is warranted.
+ */
+function sameEffectiveConfig(left, right) {
+  if (left === undefined || right === undefined) return false
+  if (left.boundary !== right.boundary) return false
+  if (left.includeBoundary !== right.includeBoundary) return false
+  if (left.mcpLazyLoading?.enabled !== right.mcpLazyLoading?.enabled) return false
+  const a = left.mcpLazyLoading?.eagerServers ?? []
+  const b = right.mcpLazyLoading?.eagerServers ?? []
+  return a.length === b.length && a.every((name, index) => name === b[index])
 }
 
 /**
