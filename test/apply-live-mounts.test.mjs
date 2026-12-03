@@ -226,6 +226,10 @@ async function activate(t, options = {}) {
           }
         }
         fibers.push(fiber)
+        if (typeof options.mcpStart === 'function') {
+          const outcome = options.mcpStart(serverName, fiber)
+          if (outcome !== undefined) return outcome
+        }
         return fiber
       }
       if (failMcpMount && label === 'pms/mcp') throw new Error('forced mcp mount failure')
@@ -285,6 +289,7 @@ async function activate(t, options = {}) {
     gateway.logger = panelConfig.logger
     gateway.getApplyState = panelConfig.getApplyState
     gateway.getConnectionStatus = panelConfig.getConnectionStatus
+    gateway.getMcpDiagnostics = panelConfig.getMcpDiagnostics
     gateway.isShadowed = panelConfig.isShadowed
     return gateway
   }
@@ -749,4 +754,109 @@ test('scoped MCP write upgrades to full remount when an external edit changed bo
   assert.equal(runtime.countPlugins('pms/instructions'), before.instructions + 1)
   assert.equal(runtime.countPlugins('pms/skills'), before.skills + 1)
   assert.equal(runtime.countPlugins('pms/mcp'), before.mcp + 1)
+})
+
+test('runtime MCP resolution diagnostics reach the panel snapshot', async (t) => {
+  const tree = workspace(t)
+  writeFileSync(join(tree.cwd, '.dsh', 'mcp.yml'), JSON.stringify({
+    servers: [{ serverName: 'bad name', transport: 'stdio', command: 'node' }]
+  }, null, 2))
+  const runtime = await activate(t, {
+    tree,
+    pluginConfig: { mcpLazyLoading: { enabled: true, eagerServers: [] } }
+  })
+  const snapshot = await runtime.panel().statusAt(tree.cwd)
+  assert.equal(snapshot.ok, true)
+  assert.ok(snapshot.warnings.some((warning) => /not a valid MCP serverName/.test(warning)))
+  assert.equal(snapshot.mcpDiagnostics.some((record) => record.stage === 'resolve'), true)
+  const row = snapshot.mcp.find((entry) => entry.server === 'bad name')
+  assert.equal(row.canProbe, false)
+})
+
+test('a bad eager server is diagnosed and the healthy server still mounts', async (t) => {
+  const tree = workspace(t)
+  writeFileSync(join(tree.cwd, '.dsh', 'mcp.yml'), JSON.stringify({
+    servers: [
+      { serverName: 'bad', transport: 'unsupported' },
+      { serverName: 'good', transport: 'stdio', command: 'node' }
+    ]
+  }, null, 2))
+  const runtime = await activate(t, {
+    tree,
+    pluginConfig: { mcpLazyLoading: { enabled: false, eagerServers: [] } }
+  })
+  assert.equal(runtime.countPlugins('mcp-client'), 1, 'only the healthy server reaches the client')
+  const snapshot = await runtime.panel().statusAt(tree.cwd)
+  const bad = snapshot.mcp.find((entry) => entry.server === 'bad')
+  assert.equal(bad.runtimeStage, 'validate')
+  assert.match(bad.runtimeError, /expected/)
+
+  const good = snapshot.mcp.find((entry) => entry.server === 'good')
+  assert.equal(good.runtimeError, null)
+  assert.ok(snapshot.warnings.some((warning) => /bad: .*\(validate\)/.test(warning)))
+})
+
+test('a same-named profile row is not displayed next to the winning project row', async (t) => {
+  const tree = workspace(t)
+  writeFileSync(join(tree.cwd, '.dsh', 'mcp.yml'), JSON.stringify({
+    servers: [{ serverName: 'exa', transport: 'stdio', command: 'node' }]
+  }, null, 2))
+  const runtime = await activate(t, {
+    tree,
+    profileEntries: [exaProfileEntry()],
+    pluginConfig: { mcpLazyLoading: { enabled: true, eagerServers: [] } }
+  })
+  const snapshot = await runtime.panel().statusAt(tree.cwd)
+  const rows = snapshot.mcp.filter((entry) => entry.server === 'exa')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].kind, 'project')
+})
+
+test('agent disposal clears its runtime MCP diagnostics', async (t) => {
+  const tree = workspace(t)
+  writeFileSync(join(tree.cwd, '.dsh', 'mcp.yml'), JSON.stringify({
+    servers: [{ serverName: 'bad name', transport: 'stdio', command: 'node' }]
+  }, null, 2))
+  const runtime = await activate(t, {
+    tree,
+    pluginConfig: { mcpLazyLoading: { enabled: true, eagerServers: [] } }
+  })
+  const before = await runtime.panel().statusAt(tree.cwd)
+  assert.ok(before.mcpDiagnostics.length > 0)
+  runtime.disposeAgent()
+  /* Diagnostics clear only after the mount cleanup settles, so a rejected
+     pending connect cannot refill the exited session. */
+  await tick()
+  await tick()
+  const after = await runtime.panel().statusAt(tree.cwd)
+  assert.deepEqual(after.mcpDiagnostics, [])
+  assert.ok(after.warnings.some((warning) => /not a valid MCP serverName/.test(warning)),
+    'the panel still reports its own resolution warning')
+})
+
+test('a startup rejection that lands after Agent exit does not refill diagnostics', async (t) => {
+  const tree = workspace(t)
+  const secret = 'FAKE_LATE_START_SECRET_123'
+  writeFileSync(join(tree.cwd, '.dsh', 'mcp.yml'), JSON.stringify({
+    servers: [
+      { serverName: 'bad', transport: 'stdio', command: 'bad-server', args: ['--api-key', secret] },
+      { serverName: 'good', transport: 'stdio', command: 'node' }
+    ]
+  }, null, 2))
+  const runtime = await activate(t, {
+    tree,
+    pluginConfig: { mcpLazyLoading: { enabled: false, eagerServers: [] } },
+    mcpStart(serverName) {
+      if (serverName !== 'bad') return undefined
+      return new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error(`late failure --api-key ${secret}`)), 15)
+      })
+    }
+  })
+  runtime.disposeAgent()
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  await tick()
+  const after = await runtime.panel().statusAt(tree.cwd)
+  assert.deepEqual(after.mcpDiagnostics, [])
+  assert.equal(JSON.stringify(after).includes(secret), false)
 })

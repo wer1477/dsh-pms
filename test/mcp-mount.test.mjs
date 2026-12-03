@@ -126,3 +126,222 @@ test('the eager mount retracts its telemetry fiber when the agent mount is dispo
   assert.equal(gone.length, 1)
   assert.equal(gone[0].serverName, 'arxiv')
 })
+
+/** A definition-shaped record. */
+function definition(name) {
+  return { name }
+}
+
+/** An Agent context that records plugin configs and accepts overrides. */
+function recordingContext(tools, options = {}) {
+  const mounted = []
+  const cleanups = []
+  const ctx = {
+    tools,
+    logger: { warn: options.warn ?? (() => {}) },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
+    effect(factory) {
+      const cleanup = factory()
+      cleanups.push(cleanup)
+      return cleanup
+    },
+    plugin(_plugin, config) {
+      mounted.push(config)
+      return options.start?.(config) ?? { dispose() {} }
+    }
+  }
+  return { ctx, mounted, cleanups }
+}
+
+test('an invalid transport in the first eager server does not block the healthy one', () => {
+  const registry = fakeTools([])
+  const diagnostics = []
+  const ready = []
+  const { ctx, mounted } = recordingContext(registry.tools)
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [
+      { serverName: 'bad', sourcePath: '/repo/.dsh/mcp.yml', config: { serverName: 'bad', transport: 'ftp' } },
+      { serverName: 'good', config: { serverName: 'good', transport: 'stdio', command: 'node' } }
+    ],
+    disabled: [],
+    trace: () => {},
+    onServerReady: (serverName) => ready.push(serverName),
+    onDiagnostic: (record) => diagnostics.push(record)
+  }).apply(ctx)
+  assert.deepEqual(mounted.map((config) => config.serverName), ['good'])
+  assert.deepEqual(diagnostics.map((record) => record.serverName), ['bad'])
+  assert.equal(diagnostics[0].stage, 'validate')
+  assert.equal(diagnostics[0].level, 'error')
+})
+
+test('a synchronous plugin failure in the first eager server does not block the healthy one', () => {
+  const registry = fakeTools([])
+  const diagnostics = []
+  const secret = 'FAKE_SYNC_MOUNT_SECRET_123'
+  const { ctx, mounted } = recordingContext(registry.tools, {
+    start(config) {
+      if (config.serverName === 'bad') throw new Error(`spawn failed --api-key ${secret}`)
+      return { dispose() {} }
+    }
+  })
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [
+      {
+        serverName: 'bad',
+        config: { serverName: 'bad', transport: 'stdio', command: 'bad', args: ['--api-key', secret] }
+      },
+      { serverName: 'good', config: { serverName: 'good', transport: 'stdio', command: 'node' } }
+    ],
+    disabled: [],
+    trace: () => {},
+    onDiagnostic: (record) => diagnostics.push(record)
+  }).apply(ctx)
+  assert.deepEqual(mounted.map((config) => config.serverName), ['bad', 'good'])
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0].stage, 'mount')
+  assert.equal(diagnostics[0].message.includes(secret), false)
+})
+
+test('an asynchronous startup failure is isolated and redacted', async () => {
+  const registry = fakeTools([])
+  const diagnostics = []
+  const secret = 'FAKE_ASYNC_START_SECRET_456'
+  const { ctx } = recordingContext(registry.tools, {
+    start(config) {
+      if (config.serverName === 'bad') return Promise.reject(new Error(`URL https://user:${secret}@host.example/x`))
+      return { dispose() {} }
+    }
+  })
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [
+      {
+        serverName: 'bad',
+        config: { serverName: 'bad', transport: 'streamable-http', url: `https://user:${secret}@host.example/x` }
+      },
+      { serverName: 'good', config: { serverName: 'good', transport: 'stdio', command: 'node' } }
+    ],
+    disabled: [],
+    trace: () => {},
+    onDiagnostic: (record) => diagnostics.push(record)
+  }).apply(ctx)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0].stage, 'start')
+  assert.equal(diagnostics[0].message.includes(secret), false)
+  assert.equal(diagnostics[0].message.includes('user:'), false)
+})
+
+test('the eager mount denies a profile row that a same-named project wins', () => {
+  const registry = fakeTools([
+    definition('mcp__foo__alpha'),
+    definition('mcp__foo__profile_only')
+  ])
+  const { ctx } = recordingContext(registry.tools)
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [{ serverName: 'foo', config: { serverName: 'foo', transport: 'stdio', command: 'node' } }],
+    globals: [{ serverName: 'foo', sourcePath: 'profile:foo' }],
+    disabled: [],
+    trace: () => {}
+  }).apply(ctx)
+  assert.deepEqual(
+    [...registry.denyFilters[0]].sort(),
+    ['mcp__foo__alpha', 'mcp__foo__profile_only'],
+    'the profile-only tool must not leak just because the project copy is eager'
+  )
+})
+
+test('an eager project foo does not deny the profile foo__bar namespace', () => {
+  const registry = fakeTools([
+    definition('mcp__foo__alpha'),
+    definition('mcp__foo__bar__beta')
+  ])
+  const { ctx } = recordingContext(registry.tools)
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [{ serverName: 'foo', config: { serverName: 'foo', transport: 'stdio', command: 'node' } }],
+    globals: [{ serverName: 'foo__bar', sourcePath: 'profile:foo__bar' }],
+    disabled: [],
+    trace: () => {}
+  }).apply(ctx)
+  assert.deepEqual([...registry.denyFilters[0]], ['mcp__foo__alpha'])
+  assert.deepEqual(registry.tools.definitions(), [
+    definition('mcp__foo__alpha'),
+    definition('mcp__foo__bar__beta')
+  ])
+})
+
+test('eager startup success clears the per-server startup diagnostic', async () => {
+  const registry = fakeTools([])
+  const diagnostics = []
+  const ready = []
+  const { ctx } = recordingContext(registry.tools)
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [{ serverName: 'good', config: { serverName: 'good', transport: 'stdio', command: 'node' } }],
+    disabled: [],
+    trace: () => {},
+    onServerReady: (serverName) => ready.push(serverName),
+    onDiagnostic: (record) => diagnostics.push(record)
+  }).apply(ctx)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(ready, ['good'])
+  assert.deepEqual(diagnostics, [])
+})
+
+test('with the master switch off a bad first server leaves the healthy one mounted and callable', () => {
+  const scoped = new Map()
+  const tools = {
+    definitions: () => [],
+    restrict: () => () => {},
+    register(definition) {
+      scoped.set(definition.name, definition)
+      return () => scoped.delete(definition.name)
+    }
+  }
+  const diagnostics = []
+  const fibers = []
+  const ctx = {
+    tools,
+    logger: { warn() {} },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
+    effect(factory) {
+      factory()
+    },
+    plugin(_plugin, config) {
+      if (config.serverName === 'good') tools.register({ name: 'mcp__good__tool' })
+      const fiber = { serverName: config.serverName, dispose() {} }
+      fibers.push(fiber)
+      return fiber
+    }
+  }
+  createEagerMount({
+    agent: { session: { id: 'session-1', header: { cwd: '/repo' } } },
+    servers: [
+      { serverName: 'bad', config: { serverName: 'bad', transport: 'unsupported' } },
+      { serverName: 'good', config: { serverName: 'good', transport: 'stdio', command: 'node' } }
+    ],
+    disabled: [],
+    trace: () => {},
+    onServerFiber: (serverName, fiber) => fibers.push({ serverName, fiber }),
+    onDiagnostic: (record) => diagnostics.push(record)
+  }).apply(ctx)
+  assert.deepEqual([...scoped.keys()], ['mcp__good__tool'], 'the healthy server tool must be registered and visible')
+  assert.equal(fibers.some((fiber) => fiber.serverName === 'bad'), false)
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0].serverName, 'bad')
+  assert.equal(diagnostics[0].stage, 'validate')
+})

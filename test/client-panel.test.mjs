@@ -760,3 +760,83 @@ test('the prompt table shows included, truncated and budget-omitted status per f
   assert.match(text, /\/link\/broad\/AGENTS\.md/)
   assert.doesNotMatch(text, /\/repo\/broad\/AGENTS\.md/)
 })
+
+test('a probe failure shows its reason and adopts the returned snapshot', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  transport.respond(transport.calls[0], snapshot({
+    mcp: [row({ server: 'remote', kind: 'project', toolCount: null, catalogOk: null, canProbe: true })],
+  }))
+  await settle(renderer)
+  const probe = find(renderer.root, (node) => node.props?.['data-action'] === 'probe')
+  assert.ok(probe)
+  probe.props.onClick()
+  await settle(renderer)
+  const probeCall = transport.calls.at(-1)
+  assert.equal(probeCall.method, 'probe')
+  const before = transport.calls.length
+
+  transport.respond(probeCall, {
+    ok: false,
+    connected: false,
+    catalogWritten: true,
+    serverName: 'remote',
+    stage: 'connect',
+    error: 'connection refused',
+    snapshot: snapshot({
+      mcp: [row({
+        server: 'remote',
+        kind: 'project',
+        toolCount: null,
+        catalogOk: false,
+        catalogStage: 'connect',
+        catalogMessage: 'connection refused',
+        canProbe: true,
+      })],
+    }),
+  })
+  await settle(renderer)
+  assert.equal(transport.calls.length, before, 'the probe snapshot must be adopted without a second status call')
+  const text = textOf(renderer.root)
+  assert.match(text, /探测失败（connect）：connection refused/)
+  assert.match(text, /探测失败（connect）/)
+})
+
+test('a runtime startup failure is visible on the row and keeps the probe entry', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  transport.respond(transport.calls[0], snapshot({
+    mcp: [row({
+      server: 'remote',
+      kind: 'project',
+      toolCount: null,
+      catalogOk: null,
+      canProbe: true,
+      runtimeError: 'spawn ENOENT',
+      runtimeStage: 'start',
+    })],
+  }))
+  await settle(renderer)
+  const text = textOf(renderer.root)
+  assert.match(text, /启动失败/)
+  const status = find(renderer.root, (node) => node.props?.title === 'spawn ENOENT')
+  assert.ok(status, 'the failure reason must be available as a tooltip')
+  const probe = find(renderer.root, (node) => node.props?.['data-action'] === 'probe')
+  assert.ok(probe, 'a failed startup must still offer a retry probe')
+})
+
+test('a connect-stage runtime failure is labelled as a connection failure', async (t) => {
+  const { renderer, transport } = await mountPanel(t)
+  transport.respond(transport.calls[0], snapshot({
+    mcp: [row({
+      server: 'remote',
+      kind: 'project',
+      toolCount: null,
+      catalogOk: null,
+      canProbe: true,
+      runtimeError: 'startup timed out after 1000ms',
+      runtimeStage: 'connect',
+    })],
+  }))
+  await settle(renderer)
+  assert.match(textOf(renderer.root), /连接失败/)
+  assert.doesNotMatch(textOf(renderer.root), /启动失败/)
+})

@@ -641,8 +641,12 @@ test('probe errors, records, cache files and logs never contain expanded credent
     message: `bad https://user:${secret}@mcp.example.com/token/${secret}?key=${secret} Authorization: Bearer ${secret}`
   })
   const outcome = await gateway.probe(tree.cwd, 'remote')
-  assert.equal(outcome.ok, true)
+  /* The inner failure must not be hidden behind an outer `ok: true`. */
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.connected, false)
+  assert.equal(outcome.catalogWritten, true)
   assert.equal(outcome.record.ok, false)
+  assert.equal(typeof outcome.error, 'string')
   assert.equal(JSON.stringify(outcome).includes(secret), false)
   const cachePath = catalogPath(tree.dshHome, 'remote')
   const cache = readFileSync(cachePath, 'utf8')

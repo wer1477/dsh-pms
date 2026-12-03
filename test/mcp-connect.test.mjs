@@ -57,7 +57,7 @@ test('the connector shares one hidden scope and disposes it', async () => {
   assert.equal(first.scopeKey, 'scope-1')
   assert.equal(mounted.length, 1)
   assert.equal(mounted[0].cwd, '/repo')
-  connector.dispose()
+  await connector.dispose()
   assert.deepEqual(disposed, [true])
 })
 
@@ -105,8 +105,123 @@ test('the connector reports its mount fiber and retracts it on disposal', async 
   assert.equal(reported.length, 1)
   assert.equal(reported[0].serverName, 'arxiv')
   assert.equal(reported[0].fiber.active, true)
-  connector.dispose()
+  await connector.dispose()
   assert.equal(gone.length, 1)
   assert.equal(gone[0].serverName, 'arxiv')
   assert.equal(gone[0].fiber, reported[0].fiber)
+})
+
+/** One resolved server record. */
+function server(name = 'arxiv') {
+  return { serverName: name, config: { serverName: name, transport: 'stdio', command: 'x' } }
+}
+
+/** Resolve after one macrotask, so pending attempts have started. */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test('the timeout budget starts before the mount promise settles', async () => {
+  const disposed = []
+  let resolveMount
+  const connector = createConnector({
+    ctx: {},
+    cwd: '/repo',
+    connectTimeoutMs: 25,
+    createScopeFn: () => ({ ctx: {}, dispose() { disposed.push(true) } }),
+    scopeKeyOf: () => 'scope-1',
+    mountPlugin: () => new Promise((resolve) => { resolveMount = resolve })
+  })
+  /* The mount is still pending when the budget expires: rejecting here proves
+     the deadline covers `mountPlugin` and not only the fiber after it. */
+  await assert.rejects(() => connector.connect(server()), /timed out/)
+  assert.equal(disposed.length, 1, 'the pending scope is cleaned at the timeout')
+  resolveMount({ active: true })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(disposed.length, 1, 'a late mount must not dispose the scope twice')
+  await connector.dispose()
+  assert.equal(disposed.length, 1)
+})
+
+test('a fiber that never becomes ready times out and disposes once', async () => {
+  const disposed = []
+  const connector = createConnector({
+    ctx: {},
+    cwd: '/repo',
+    connectTimeoutMs: 20,
+    createScopeFn: () => ({ ctx: {}, dispose() { disposed.push(true) } }),
+    scopeKeyOf: () => 'scope-1',
+    mountPlugin: async () => new Promise(() => {})
+  })
+  await assert.rejects(() => connector.connect(server()), /timed out/)
+  await connector.dispose()
+  assert.deepEqual(disposed, [true])
+})
+
+test('dispose aborts a pending mount, retracts telemetry, and a late completion disposes once', async () => {
+  const disposed = []
+  const gone = []
+  let resolveMount
+  const mountPromise = new Promise((resolve) => { resolveMount = resolve })
+  const connector = createConnector({
+    ctx: {},
+    cwd: '/repo',
+    connectTimeoutMs: 5000,
+    createScopeFn: () => ({ ctx: {}, dispose() { disposed.push(true) } }),
+    scopeKeyOf: () => 'scope-1',
+    mountPlugin: () => mountPromise,
+    onFiber: () => {},
+    onFiberGone: (serverName) => gone.push(serverName)
+  })
+  const pending = assert.rejects(() => connector.connect(server()), /disposed/)
+  await tick()
+  const first = connector.dispose()
+  const second = connector.dispose()
+  assert.equal(first, second, 'repeated dispose must share one completion promise')
+  await pending
+  resolveMount({ active: true })
+  await first
+  await tick()
+  assert.deepEqual(disposed, [true])
+  assert.deepEqual(gone, [])
+})
+
+test('a ready scope is disposed exactly once across repeated and entry-level cleanup', async () => {
+  const disposed = []
+  const connector = createConnector({
+    ctx: {},
+    cwd: '/repo',
+    connectTimeoutMs: 5000,
+    createScopeFn: () => ({ ctx: {}, dispose() { disposed.push(true) } }),
+    scopeKeyOf: () => 'scope-1',
+    mountPlugin: async () => ({ active: true })
+  })
+  const entry = await connector.connect(server())
+  const first = connector.dispose()
+  const second = connector.dispose()
+  assert.equal(first, second)
+  await first
+  await entry.dispose()
+  await connector.dispose()
+  assert.deepEqual(disposed, [true])
+})
+
+test('disposing a ready server retracts its telemetry fiber exactly once', async () => {
+  const disposed = []
+  const gone = []
+  const fiber = { active: true }
+  const connector = createConnector({
+    ctx: {},
+    cwd: '/repo',
+    connectTimeoutMs: 5000,
+    createScopeFn: () => ({ ctx: {}, dispose() { disposed.push(true) } }),
+    scopeKeyOf: () => 'scope-1',
+    mountPlugin: async () => fiber,
+    onFiber: () => {},
+    onFiberGone: (serverName, reported) => gone.push({ serverName, fiber: reported })
+  })
+  await connector.connect(server())
+  await connector.dispose()
+  await connector.dispose()
+  assert.deepEqual(gone.map((entry) => entry.serverName), ['arxiv'])
+  assert.equal(gone[0].fiber, fiber)
+  assert.deepEqual(disposed, [true])
 })

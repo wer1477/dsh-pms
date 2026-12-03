@@ -125,8 +125,11 @@ window.__ModuleLoader__.load({
      * Call the host remote over the plain /api channel.
      * @param method - remote method name.
      * @param args - named arguments, matching the method signature.
+     * @param options - `{ acceptFailure }`: return an application-level
+     *   `{ ok: false }` value instead of throwing, for operations such as a
+     *   probe whose failure is itself the result to display.
      */
-    async function callRemote(method, args) {
+    async function callRemote(method, args, options) {
       const rpcId = newRpcId();
       const response = await fetch(`/api/pmsPanel/${method}`, {
         method: 'POST',
@@ -146,8 +149,11 @@ window.__ModuleLoader__.load({
       if (result && result.ok === true && Object.prototype.hasOwnProperty.call(result, 'value')) {
         const value = result.value;
         /* The gateway wraps every successful call as `{ ok: true, value }`; an
-           application-level failure travels inside that value. */
-        if (value && value.ok === false) throw new Error(value.error || '远端返回失败');
+           application-level failure travels inside that value. A probe reports
+           its own outcome as that value, so it opts out of the throw. */
+        if (value && value.ok === false && options?.acceptFailure !== true) {
+          throw new Error(value.error || '远端返回失败');
+        }
         return value;
       }
       return result;
@@ -200,7 +206,20 @@ window.__ModuleLoader__.load({
       if (connection && connection.state === 'connected' && row.loadingMode === 'eager') {
         return { text: '已连接', color: COLORS.active };
       }
-      if (row.catalogOk === false) return { text: `探测失败${row.catalogStage ? `（${row.catalogStage}）` : ''}`, color: COLORS.error };
+      if (row.runtimeError) {
+        return {
+          text: row.runtimeStage === 'connect' ? '连接失败' : '启动失败',
+          color: COLORS.error,
+          title: row.runtimeError,
+        };
+      }
+      if (row.catalogOk === false) {
+        return {
+          text: `探测失败${row.catalogStage ? `（${row.catalogStage}）` : ''}`,
+          color: COLORS.error,
+          title: row.catalogMessage || undefined,
+        };
+      }
       if (row.catalogOk === null || row.catalogOk === undefined) return { text: '未探测', color: COLORS.warn };
       return { text: '可用', color: COLORS.active };
     }
@@ -310,7 +329,7 @@ window.__ModuleLoader__.load({
                   busy: modeBusy || probeBusy,
                   onClick: () => props.onToggle(row, !row.disabled),
                 }),
-                row.canProbe && (row.toolCount === null || row.catalogOk === false)
+                row.canProbe && (row.toolCount === null || row.catalogOk === false || row.runtimeError)
                   ? h('button', {
                       style: styles.button,
                       disabled: modeBusy || probeBusy,
@@ -683,9 +702,9 @@ window.__ModuleLoader__.load({
         const payload = { ...(options.args || {}) };
         if (view.requested === 'manual') payload.cwdChoice = view.cwd;
         return Promise.resolve()
-          .then(() => callRemote(options.method, payload))
+          .then(() => callRemote(options.method, payload, { acceptFailure: options.allowFailure === true }))
           .then((result) => {
-            if (!result || result.ok === false) {
+            if (!result || (result.ok === false && options.allowFailure !== true)) {
               throw new Error((result && result.error) || '远端返回失败');
             }
             if (!aliveRef.current) return result;
@@ -694,7 +713,10 @@ window.__ModuleLoader__.load({
               snapshotSeqRef.current = commit;
               setState({ phase: 'ready', data: snapshot, error: null });
             }
-            if (feedback === feedbackRef.current) {
+            if (feedback === feedbackRef.current && typeof options.describe === 'function') {
+              const described = options.describe(result);
+              if (described) setNotice(described);
+            } else if (feedback === feedbackRef.current) {
               const apply = result.apply
                 || (result.reloadError ? { state: 'failed', error: result.reloadError } : { state: 'applied' });
               if (apply.state === 'failed' || result.reloadError) {
@@ -765,8 +787,17 @@ window.__ModuleLoader__.load({
         method: 'probe',
         args: { serverName: row.server },
         pendingText: '正在探测服务器…',
-        successText: '探测完成',
+        allowFailure: true,
         refresh: true,
+        describe: (result) => {
+          if (result.connected === true) {
+            const count = typeof result.toolCount === 'number' ? result.toolCount : 0;
+            const cached = result.catalogWritten === false ? '（目录缓存未写入）' : '';
+            return { kind: 'ok', text: `探测完成：已连接，读取 ${count} 个工具${cached}` };
+          }
+          const stage = result.stage ? `（${result.stage}）` : '';
+          return { kind: 'error', text: `探测失败${stage}：${result.error || '未知错误'}` };
+        },
       }), [runWrite]);
 
       const toggle = React.useCallback((kind, row, disabled) => {

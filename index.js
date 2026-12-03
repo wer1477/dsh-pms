@@ -20,8 +20,10 @@ import { globalConfigPath, resolveEffectiveConfig, watchGlobalConfig } from './l
 import { createInstructionsMount } from './lib/instructions.js'
 import { applyPolicy, collectMcpServers } from './lib/mcp.js'
 import { DISCLOSURE_RECORD, createDisclosureStore, disclosurePayload } from './lib/mcp-disclosure.js'
+import { createMcpDiagnostics } from './lib/mcp-diagnostics.js'
 import { createMcpMount } from './lib/mcp-mount.js'
 import { createMcpTelemetry } from './lib/mcp-telemetry.js'
+import { collectSensitiveValues, redactSensitive } from './lib/endpoint-summary.js'
 import { PmsPanelGateway } from './lib/panel.js'
 import { isSamePath, resolveDshHome } from './lib/platform.js'
 import { profileServerRows } from './lib/profile-servers.js'
@@ -167,6 +169,8 @@ export async function apply(ctx, config = {}) {
   const cleanupTasks = new Set()
   /** Connection status and profile-shadow telemetry shared with the panel. */
   const telemetry = createMcpTelemetry()
+  /** Runtime MCP resolution/startup diagnostics shared with the panel. */
+  const diagnostics = createMcpDiagnostics()
   /** True once the host plugin starts unloading. */
   let pluginDisposed = false
   /** Increments for every effective configuration actually applied. */
@@ -314,39 +318,69 @@ export async function apply(ctx, config = {}) {
       }))
     }
     if (kind !== 'mcp' || snapshot === undefined) return undefined
-    const collected = collectMcpServers(snapshot.layers, {
-      probe,
-      parseYaml: (text) => parseDocument(text, 'inline.yml'),
-      env: process.env,
-      onMissing: (variable, path) => trace(`${path}: environment variable ${variable} is unset`)
-    })
-    const { servers, withheld } = applyPolicy(collected.entries, snapshot.layers, snapshot.effective.mcp.disable)
-    let globals = []
+    const sessionId = agent.session.id
+    /* A fresh MCP mount starts a fresh diagnostic generation for this session;
+       a stale startup failure from an earlier mount must not stick to the row,
+       and a pending connection that settles after exit cannot write back. */
+    const generation = diagnostics.begin(sessionId, cwd)
+    const report = (record) => diagnostics.report({ ...record, sessionId, cwd, generation })
+    let secrets = []
     try {
-      const owned = new Set([...servers, ...withheld].map((server) => server.serverName))
-      globals = profileServerRows(ctx.loader?.entries?.() ?? [], owned)
+      const collected = collectMcpServers(snapshot.layers, {
+        probe,
+        parseYaml: (text) => parseDocument(text, 'inline.yml'),
+        env: process.env,
+        onMissing: (variable, path) => report({
+          stage: 'resolve',
+          level: 'warn',
+          message: `${path}: environment variable ${variable} is unset; the reference resolves to an empty string`
+        })
+      })
+      const { servers, withheld } = applyPolicy(collected.entries, snapshot.layers, snapshot.effective.mcp.disable)
+      let globals = []
+      try {
+        const owned = new Set([...servers, ...withheld].map((server) => server.serverName))
+        globals = profileServerRows(ctx.loader?.entries?.() ?? [], owned)
+      } catch (error) {
+        trace(`profile MCP rows unavailable: ${messageOf(error)}`)
+      }
+      /* A warning can quote a malformed line; redact every value the resolved
+         rows treat as a secret before it reaches the panel store. */
+      try {
+        secrets = collectSensitiveValues([...servers, ...withheld, ...globals].map((server) => server.config), process.env)
+      } catch {
+        secrets = []
+      }
+      for (const warning of collected.warnings) {
+        report({ stage: 'resolve', level: 'warn', message: redactSensitive(warning, secrets) })
+      }
+      const fiber = agent.ctx.plugin(createMcpMount({
+        settings,
+        agent,
+        servers,
+        globals,
+        /* A disable list also names profile rows; the mount hides those tools
+           from this Agent instead of leaving the global registration visible. */
+        disabled: snapshot.effective.mcp.disable,
+        dshHome,
+        disclosure,
+        trace,
+        onServerFiber: (serverName, mountedFiber) => telemetry.track(serverName, mountedFiber),
+        onServerUnmount: (serverName, mountedFiber) => telemetry.untrack(serverName, mountedFiber),
+        onServerReady: (serverName) => diagnostics.clearServer(sessionId, serverName, generation),
+        onDiagnostic: (record) => report(record),
+        reportShadowed: (sessionIdValue, names) => telemetry.setShadowed(sessionIdValue, names)
+      }))
+      trace(
+        `session ${sessionId} mcp servers=${servers.length} profile=${globals.length} disabled=${snapshot.effective.mcp.disable.length} lazy=${settings.mcpLazyLoading.enabled}`
+      )
+      return fiber
     } catch (error) {
-      trace(`profile MCP rows unavailable: ${messageOf(error)}`)
+      const detail = redactSensitive(messageOf(error), secrets)
+      report({ stage: 'mount', level: 'error', message: detail })
+      ctx.logger.warn(`dsh-pms: session ${sessionId} mcp mount failed: ${detail}`)
+      throw error
     }
-    const fiber = agent.ctx.plugin(createMcpMount({
-      settings,
-      agent,
-      servers,
-      globals,
-      /* A disable list also names profile rows; the mount hides those tools
-         from this Agent instead of leaving the global registration visible. */
-      disabled: snapshot.effective.mcp.disable,
-      dshHome,
-      disclosure,
-      trace,
-      onServerFiber: (serverName, mountedFiber) => telemetry.track(serverName, mountedFiber),
-      onServerUnmount: (serverName, mountedFiber) => telemetry.untrack(serverName, mountedFiber),
-      reportShadowed: (sessionId, names) => telemetry.setShadowed(sessionId, names)
-    }))
-    trace(
-      `session ${agent.session.id} mcp servers=${servers.length} profile=${globals.length} disabled=${snapshot.effective.mcp.disable.length} lazy=${settings.mcpLazyLoading.enabled}`
-    )
-    return fiber
   }
 
   /**
@@ -541,17 +575,32 @@ export async function apply(ctx, config = {}) {
   const disposeAgent = (agent) => {
     if (disposedAgents.has(agent)) return
     disposedAgents.add(agent)
-    if (liveAgents.get(agent.session.id) === agent) liveAgents.delete(agent.session.id)
+    const sessionId = agent.session.id
+    /* A late `agent/disposed` for an already-replaced Agent must not clear the
+       replacement's diagnostics. */
+    const ownsSession = liveAgents.get(sessionId) === agent
+    if (ownsSession) liveAgents.delete(sessionId)
     staleKinds.delete(agent)
+    const generation = diagnostics.generationOf(sessionId)
     const state = mounted.get(agent)
-    if (state === undefined) return
+    if (state === undefined) {
+      if (ownsSession && generation !== undefined) diagnostics.clear(sessionId, generation)
+      return
+    }
     mounted.delete(agent)
     const tasks = []
     for (const [kind, fiber] of state.fibers) {
-      tasks.push(disposeFiber(fiber, `session ${agent.session.id} ${kind}`))
+      tasks.push(disposeFiber(fiber, `session ${sessionId} ${kind}`))
     }
     state.fibers.clear()
-    trackCleanup(Promise.all(tasks), `session ${agent.session.id} cleanup`)
+    /* Clear only after the mounts settled: an aborted pending connect can
+       reject during cleanup, and that late rejection must not refill the
+       already-exited session. The generation check protects a replacement
+       Agent that begins mounting in the meantime. */
+    const cleanup = trackCleanup(Promise.all(tasks), `session ${sessionId} cleanup`)
+    if (ownsSession && generation !== undefined) {
+      void cleanup.finally(() => diagnostics.clear(sessionId, generation))
+    }
   }
 
   ctx.on('agent/created', ({ agent }) => {
@@ -745,6 +794,7 @@ export async function apply(ctx, config = {}) {
     onConfigChanged: (options) => reload(options),
     getApplyState: (cwd) => describeApplyState(cwd),
     getConnectionStatus: (serverName) => telemetry.connectionOf(serverName),
+    getMcpDiagnostics: (cwd) => diagnostics.listAt(cwd),
     isShadowed: (serverName) => telemetry.isShadowed(serverName)
   })
 
@@ -755,9 +805,12 @@ export async function apply(ctx, config = {}) {
        re-apply would otherwise leave the old `mcp_search` registration and a
        connector still bound to the previous settings. One failing fiber must
        not keep the remaining ones alive. */
+    const disposedDiagnostics = []
     for (const agent of [...mounted.keys()]) {
       const state = mounted.get(agent)
       disposedAgents.add(agent)
+      const generation = diagnostics.generationOf(agent.session.id)
+      if (generation !== undefined) disposedDiagnostics.push([agent.session.id, generation])
       mounted.delete(agent)
       if (state === undefined) continue
       const tasks = []
@@ -780,6 +833,10 @@ export async function apply(ctx, config = {}) {
         if (cleanupTasks.size === batch.length) break
       }
       cleanupTasks.clear()
+    }).finally(() => {
+      for (const [sessionId, generation] of disposedDiagnostics) {
+        diagnostics.clear(sessionId, generation)
+      }
     })
   }, 'pms.lifecycle')
 }

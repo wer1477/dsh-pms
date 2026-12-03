@@ -10,22 +10,23 @@ const B = join(A, 'b')
 const parseYaml = (text) => JSON.parse(text)
 
 test('a native list is normalized as-is', () => {
-  const entries = normalizeServers([{ serverName: 'arxiv', transport: 'stdio', command: 'uvx' }])
+  const { entries, warnings } = normalizeServers([{ serverName: 'arxiv', transport: 'stdio', command: 'uvx' }])
   assert.deepEqual(entries, [{ serverName: 'arxiv', config: { serverName: 'arxiv', transport: 'stdio', command: 'uvx' } }])
+  assert.deepEqual(warnings, [])
 })
 
 test('a servers mapping and a Claude Code map are both accepted', () => {
-  const fromServers = normalizeServers({ servers: { arxiv: { command: 'uvx', args: ['a'] } } })
+  const fromServers = normalizeServers({ servers: { arxiv: { command: 'uvx', args: ['a'] } } }).entries
   assert.equal(fromServers[0].serverName, 'arxiv')
   assert.equal(fromServers[0].config.transport, 'stdio')
-  const fromClaude = normalizeServers({ mcpServers: { web: { url: 'https://example.test/mcp' } } })
+  const fromClaude = normalizeServers({ mcpServers: { web: { url: 'https://example.test/mcp' } } }).entries
   assert.equal(fromClaude[0].config.transport, 'streamable-http')
   assert.equal(fromClaude[0].config.url, 'https://example.test/mcp')
 })
 
 test('${NAME} references resolve and report missing names', () => {
   const missing = []
-  const entries = normalizeServers(
+  const { entries } = normalizeServers(
     [{ serverName: 'x', transport: 'stdio', command: 'run', env: { TOKEN: '${TOKEN}' } }],
     { env: { TOKEN: 'secret' }, onMissing: (name) => missing.push(name) }
   )
@@ -37,14 +38,57 @@ test('${NAME} references resolve and report missing names', () => {
   assert.deepEqual(missing, ['NOPE'])
 })
 
-test('unusable documents throw with the source path', () => {
+test('an unusable document shape still throws with the source path', () => {
   assert.throws(() => normalizeServers({ nothing: true }, { filePath: 'a.yml' }), /a\.yml/)
-  assert.throws(() => normalizeServers([{ transport: 'stdio' }], { filePath: 'a.yml' }), /serverName/)
-  assert.throws(() => normalizeServers({ mcpServers: { x: { type: 'sse', url: 'u' } } }, { filePath: 'a.yml' }), /SSE/)
-  assert.throws(
-    () => normalizeServers([{ serverName: 'x', command: 'a' }, { serverName: 'x', command: 'b' }], { filePath: 'a.yml' }),
-    /more than once/
+})
+
+test('one bad declaration is a warning while healthy siblings survive', () => {
+  const single = normalizeServers([{ transport: 'stdio' }], { filePath: 'a.yml' })
+  assert.deepEqual(single.entries, [])
+  assert.equal(single.warnings.length, 1)
+  assert.match(single.warnings[0], /serverName/)
+
+  const sse = normalizeServers({ mcpServers: { x: { type: 'sse', url: 'u' } } }, { filePath: 'a.yml' })
+  assert.deepEqual(sse.entries, [])
+  assert.match(sse.warnings[0], /SSE/)
+
+  const duplicate = normalizeServers(
+    [{ serverName: 'x', command: 'a' }, { serverName: 'x', command: 'b' }],
+    { filePath: 'a.yml' }
   )
+  assert.equal(duplicate.entries.length, 1)
+  assert.equal(duplicate.entries[0].config.command, 'a')
+  assert.match(duplicate.warnings[0], /more than once/)
+
+  const mixed = normalizeServers({
+    servers: [
+      { serverName: 'healthy', transport: 'stdio', command: 'run' },
+      'not-a-mapping',
+      { transport: 'stdio' },
+      { serverName: 'also-healthy', transport: 'stdio', command: 'run' }
+    ]
+  }, { filePath: 'a.yml' })
+  assert.deepEqual(mixed.entries.map((entry) => entry.serverName), ['healthy', 'also-healthy'])
+  assert.equal(mixed.warnings.length, 2)
+  assert.match(mixed.warnings[0], /#2 must be a mapping/)
+  assert.match(mixed.warnings[1], /#3 requires a "serverName"/)
+})
+
+test('collectMcpServers keeps the healthy server next to a malformed sibling in one file', () => {
+  const path = join(A, 'mixed.yml')
+  const probe = {
+    readText: () => JSON.stringify({
+      servers: [
+        { serverName: 'healthy', transport: 'stdio', command: 'run' },
+        'broken'
+      ]
+    })
+  }
+  const levels = [{ id: A, depth: 0, contributions: { mcp: [{ path }] } }]
+  const collected = collectMcpServers(levels, { probe, parseYaml })
+  assert.deepEqual(collected.entries.map((entry) => entry.serverName), ['healthy'])
+  assert.equal(collected.warnings.length, 1)
+  assert.match(collected.warnings[0], /#2 must be a mapping/)
 })
 
 test('mergeServerLevels keeps the nearest declaration and records the shadowed one', () => {

@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { DISCLOSURE_RECORD, createDisclosureStore } from '../lib/mcp-disclosure.js'
 import { createProgressiveMount } from '../lib/mcp-progressive.js'
 import { readCatalog, recordFromProbe, writeCatalog } from '../lib/mcp-catalog.js'
+import { createMcpDiagnostics } from '../lib/mcp-diagnostics.js'
 
 /** A fake tool registry with global, hidden-scope and agent-scope views. */
 function fakeTools(globalDefinitions = []) {
@@ -156,11 +157,13 @@ function mount(t, options) {
     reportShadowed: options.reportShadowed,
     onServerFiber: options.onServerFiber,
     onServerUnmount: options.onServerUnmount,
+    onServerReady: options.onServerReady,
+    onDiagnostic: options.onDiagnostic,
     connector,
-    mountEager: (server) => {
+    mountEager: options.mountEager ?? ((server) => {
       eager.push(server.serverName)
       return { dispose() {} }
-    }
+    })
   })
   const ctx = fakeContext(tools)
   plugin.apply(ctx)
@@ -335,7 +338,7 @@ test('the eager list keeps one project server resident while another stays lazy'
     eagerServers: ['local'],
     servers: [
       { serverName: 'arxiv', config: { description: 'Papers' } },
-      { serverName: 'local', config: { transport: 'stdio', command: 'node' } }
+      { serverName: 'local', config: { serverName: 'local', transport: 'stdio', command: 'node' } }
     ],
     remote: { arxiv: [definition('mcp__arxiv__search_papers')] }
   })
@@ -348,7 +351,7 @@ test('the eager list keeps one project server resident while another stays lazy'
 test('an eager project server mounts immediately when the master switch is off', (t) => {
   const { tools, connector, eager } = mount(t, {
     enabled: false,
-    servers: [{ serverName: 'arxiv', config: { transport: 'stdio', command: 'x' } }]
+    servers: [{ serverName: 'arxiv', config: { serverName: 'arxiv', transport: 'stdio', command: 'x' } }]
   })
   assert.deepEqual(eager, ['arxiv'])
   assert.deepEqual(connector.connects, [])
@@ -455,7 +458,7 @@ test('the progressive mount reports eager fibers and retracts them on disposal',
   const { tools, ctx } = mount(t, {
     globals: [definition('mcp__exa__web_search_exa')],
     globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }],
-    servers: [{ serverName: 'local', config: { transport: 'stdio', command: 'x' } }],
+    servers: [{ serverName: 'local', config: { serverName: 'local', transport: 'stdio', command: 'x' } }],
     eagerServers: ['local'],
     reportShadowed: (sessionId, names) => shadows.push({ sessionId, names: [...names] }),
     onServerFiber: (serverName, fiber) => reported.push({ serverName, fiber }),
@@ -468,4 +471,210 @@ test('the progressive mount reports eager fibers and retracts them on disposal',
   ctx.dispose()
   assert.deepEqual(gone.map((entry) => entry.serverName), ['local'])
   assert.equal(gone[0].fiber, reported[0].fiber)
+})
+
+/** Seed one project tool into the Agent scope, as the eager mount would. */
+function scopedDefinition(tools, definition) {
+  tools.scoped.set(definition.name, { definition, when: undefined })
+}
+
+/**
+ * One same-named project/profile pair, per loading mode: the project row wins
+ * and the profile-only tool must never become visible.
+ */
+const ownershipModes = [
+  { label: 'lazy', enabled: true, eagerServers: [] },
+  { label: 'project eager via the eager list', enabled: true, eagerServers: ['foo'] },
+  { label: 'master switch off', enabled: false, eagerServers: [] }
+]
+
+for (const mode of ownershipModes) {
+  test(`the same-named project tool wins and the profile-only tool stays hidden (${mode.label})`, (t) => {
+    const eagerSeen = []
+    const alpha = definition('mcp__foo__alpha')
+    const beta = definition('mcp__foo__beta')
+    const remoteAlpha = definition('mcp__foo__alpha')
+    const { tools, connector } = mount(t, {
+      enabled: mode.enabled,
+      eagerServers: mode.eagerServers,
+      globals: [alpha, beta],
+      globalsRows: [{ serverName: 'foo', sourcePath: 'profile:foo' }],
+      servers: [{ serverName: 'foo', config: { serverName: 'foo', transport: 'stdio', command: 'x' } }],
+      remote: { foo: [remoteAlpha] },
+      mountEager: mode.enabled === false || mode.eagerServers.length > 0
+        ? (server) => {
+          if (server.serverName === 'foo') eagerSeen.push('foo')
+          return { dispose() {} }
+        }
+        : undefined
+    })
+
+    const eager = mode.enabled === false || mode.eagerServers.length > 0
+    if (eager) {
+      assert.deepEqual(eagerSeen, ['foo'])
+      scopedDefinition(tools, remoteAlpha)
+      assert.deepEqual(tools.visible(), ['mcp__foo__alpha'])
+    } else {
+      assert.deepEqual(tools.visible().filter((name) => name !== 'mcp_search'), [], 'both profile tools start hidden')
+      assert.ok(tools.registration('mcp_search'))
+      const granted = tools.registration('mcp_search').definition.execute({ server: 'foo' })
+      return granted.then((result) => {
+        assert.deepEqual(result.granted, ['mcp__foo__alpha'])
+        assert.deepEqual(tools.visible().filter((name) => name !== 'mcp_search'), ['mcp__foo__alpha'])
+        assert.equal(tools.visible().includes('mcp__foo__beta'), false)
+        assert.deepEqual(connector.connects, ['foo'])
+      })
+    }
+    assert.equal(tools.visible().includes('mcp__foo__beta'), false)
+    assert.equal(tools.registration('mcp__foo__beta'), undefined)
+  })
+}
+
+test('overlapping profile namespaces keep both health check tools and deny only the named server', (t) => {
+  const fooTool = definition('mcp__foo__alpha')
+  const barTool = definition('mcp__foo__bar__beta')
+  const { tools } = mount(t, {
+    eagerServers: ['foo__bar'],
+    globals: [fooTool, barTool],
+    globalsRows: [
+      { serverName: 'foo', sourcePath: 'profile:foo' },
+      { serverName: 'foo__bar', sourcePath: 'profile:foo__bar' }
+    ]
+  })
+  assert.deepEqual(tools.visible().filter((name) => name !== 'mcp_search'), ['mcp__foo__bar__beta'])
+  assert.deepEqual([...tools.denyFilters[0]], ['mcp__foo__alpha'])
+  assert.equal(tools.denyFilters.some((filter) => filter.has('mcp__foo__bar__beta')), false)
+})
+
+test('a project foo does not deny or hide the lazy project foo__bar tools', async (t) => {
+  const home = tempHome(t)
+  seedCatalog(home, 'foo__bar', ['beta'])
+  const { tools, connector } = mount(t, {
+    dshHome: home,
+    servers: [
+      { serverName: 'foo', config: { serverName: 'foo', description: 'foo server' } },
+      { serverName: 'foo__bar', config: { serverName: 'foo__bar', description: 'bar server' } }
+    ],
+    remote: {
+      foo: [definition('mcp__foo__alpha')],
+      foo__bar: [definition('mcp__foo__bar__beta')]
+    }
+  })
+  const search = tools.registration('mcp_search')
+  const result = await search.definition.execute({ server: 'foo__bar' })
+  assert.deepEqual(result.granted, ['mcp__foo__bar__beta'])
+  assert.deepEqual(connector.connects, ['foo__bar'])
+  assert.deepEqual(tools.visible().filter((name) => name !== 'mcp_search'), ['mcp__foo__bar__beta'])
+  assert.equal(tools.denyFilters.some((filter) => filter.has('mcp__foo__bar__beta')), false)
+})
+
+test('a bad eager server is isolated from the healthy one and reports a redacted diagnostic', async (t) => {
+  const secret = 'FAKE_EAGER_DIAGNOSTIC_SECRET_123'
+  const diagnostics = []
+  const { tools } = mount(t, {
+    eagerServers: ['bad', 'good'],
+    servers: [
+      { serverName: 'bad', config: { serverName: 'bad', transport: 'stdio', command: 'bad-server' } },
+      {
+        serverName: 'good',
+        config: {
+          serverName: 'good',
+          transport: 'stdio',
+          command: 'good-server',
+          args: ['--api-key', secret],
+          env: { GOOD_TOKEN: secret }
+        }
+      }
+    ],
+    onDiagnostic: (record) => diagnostics.push(record),
+    mountEager: (server) => {
+      if (server.serverName === 'bad') throw new Error(`cannot start --api-key ${secret}`)
+      return { dispose() {} }
+    }
+  })
+  assert.deepEqual(tools.registration('mcp_search'), undefined)
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0].serverName, 'bad')
+  assert.equal(diagnostics[0].stage, 'mount')
+  assert.equal(diagnostics[0].message.includes(secret), false)
+})
+
+test('overlapping lazy profile namespaces load independently without cross-denial', async (t) => {
+  const alpha = definition('mcp__foo__alpha')
+  const beta = definition('mcp__foo__bar__beta')
+  const { tools } = mount(t, {
+    globals: [alpha, beta],
+    globalsRows: [
+      { serverName: 'foo', sourcePath: 'profile:foo' },
+      { serverName: 'foo__bar', sourcePath: 'profile:foo__bar' }
+    ]
+  })
+  assert.deepEqual([...tools.denyFilters[0]].sort(), ['mcp__foo__alpha', 'mcp__foo__bar__beta'])
+  const search = tools.registration('mcp_search')
+  const first = await search.definition.execute({ server: 'foo' })
+  assert.deepEqual(first.granted, ['mcp__foo__alpha'])
+  assert.deepEqual(tools.visible().sort(), ['mcp__foo__alpha', 'mcp_search'])
+  const second = await search.definition.execute({ server: 'foo__bar' })
+  assert.deepEqual(second.granted, ['mcp__foo__bar__beta'])
+  assert.deepEqual(tools.visible().sort(), ['mcp__foo__alpha', 'mcp__foo__bar__beta', 'mcp_search'])
+})
+
+test('a connect that rejects after the Agent exits does not backfill diagnostics', async (t) => {
+  const diagnostics = createMcpDiagnostics()
+  const generation = diagnostics.begin('session-1', '/repo')
+  const reported = []
+  let rejectConnect
+  const connector = {
+    connected: () => undefined,
+    connect: () => new Promise((_resolve, reject) => { rejectConnect = reject }),
+    dispose() {
+      rejectConnect?.(new Error('connector disposed'))
+    }
+  }
+  const { tools, ctx } = mount(t, {
+    connector,
+    servers: [{ serverName: 'local', config: { serverName: 'local' } }],
+    onDiagnostic: (record) => {
+      reported.push(record)
+      diagnostics.report({ ...record, sessionId: 'session-1', cwd: '/repo', generation })
+    }
+  })
+  const search = tools.registration('mcp_search')
+  const pending = search.definition.execute({ server: 'local' })
+  ctx.dispose()
+  await pending
+  diagnostics.clear('session-1', generation)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(reported, [], 'the disposed mount must not report the aborted connect')
+  assert.deepEqual(diagnostics.listForSession('session-1'), [])
+  assert.equal(diagnostics.report({
+    sessionId: 'session-1',
+    generation,
+    stage: 'connect',
+    message: 'late rejection'
+  }), false)
+  assert.deepEqual(diagnostics.listForSession('session-1'), [])
+})
+
+test('a connect that succeeds after disposal writes no catalog and grants nothing', async (t) => {
+  const home = tempHome(t)
+  let resolveConnect
+  const connector = {
+    connected: () => undefined,
+    connect: () => new Promise((resolve) => { resolveConnect = resolve }),
+    dispose() {}
+  }
+  const { tools, ctx, plugin } = mount(t, {
+    dshHome: home,
+    connector,
+    servers: [{ serverName: 'local', config: { serverName: 'local' } }]
+  })
+  const search = tools.registration('mcp_search')
+  const pending = search.definition.execute({ server: 'local' })
+  ctx.dispose()
+  resolveConnect({ scopeKey: Symbol('late'), dispose() {} })
+  await pending
+  await plugin.ready
+  assert.equal(readCatalog(home, 'local'), undefined)
+  assert.equal(tools.registration('mcp__local__anything'), undefined)
 })
