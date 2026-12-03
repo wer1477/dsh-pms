@@ -314,7 +314,8 @@ skills:
   assert.equal(reloads, 1)
   /* A layer policy write does not touch `$DSH_HOME/pms.yml`, so the host reload
      must be told to remount even though the global comparison would match. */
-  assert.deepEqual(reloadCalls[0], { force: true })
+  assert.equal(reloadCalls[0].force, true)
+  assert.deepEqual(reloadCalls[0].kinds, ['all'])
   assert.equal(isolated.snapshot.ok, true)
   assert.deepEqual(isolated.snapshot.layers.map((layer) => layer.id), [tree.proj, tree.src])
   const cutoff = isolated.snapshot.inheritanceChain.find((layer) => layer.dir === tree.proj)
@@ -491,7 +492,8 @@ test('setDisabled forces a remount and preserves the rest of the layer policy', 
   assert.equal(result.ok, true)
   assert.equal(result.path, policyPath)
   /* Without the forced remount the write would not reach the running mounts. */
-  assert.deepEqual(reloadOptions, { force: true })
+  assert.equal(reloadOptions.force, true)
+  assert.deepEqual(reloadOptions.kinds, ['mcp'])
   const document = parseYaml(readFileSync(policyPath, 'utf8'))
   assert.deepEqual(document.mcp.disable, ['arxiv', 'keep'])
   assert.equal(document.order, 4)

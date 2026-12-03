@@ -153,6 +153,9 @@ function mount(t, options) {
     dshHome: options.dshHome,
     disclosure,
     trace: options.trace ?? (() => {}),
+    reportShadowed: options.reportShadowed,
+    onServerFiber: options.onServerFiber,
+    onServerUnmount: options.onServerUnmount,
     connector,
     mountEager: (server) => {
       eager.push(server.serverName)
@@ -442,4 +445,27 @@ test('a later profile registration is denied after the mount installed the filte
   tools.addGlobal(late)
   assert.equal(tools.visible().includes('mcp__exa__late_tool'), false)
   assert.equal(tools.denyFilters.some((filter) => filter.has('mcp__exa__late_tool')), true)
+})
+
+
+test('the progressive mount reports eager fibers and retracts them on disposal', (t) => {
+  const reported = []
+  const gone = []
+  const shadows = []
+  const { tools, ctx } = mount(t, {
+    globals: [definition('mcp__exa__web_search_exa')],
+    globalsRows: [{ serverName: 'exa', sourcePath: 'profile:mcp-exa' }],
+    servers: [{ serverName: 'local', config: { transport: 'stdio', command: 'x' } }],
+    eagerServers: ['local'],
+    reportShadowed: (sessionId, names) => shadows.push({ sessionId, names: [...names] }),
+    onServerFiber: (serverName, fiber) => reported.push({ serverName, fiber }),
+    onServerUnmount: (serverName, fiber) => gone.push({ serverName, fiber })
+  })
+  assert.deepEqual(reported.map((entry) => entry.serverName), ['local'])
+  assert.ok(reported[0].fiber)
+  assert.deepEqual(shadows[0], { sessionId: 'session-1', names: ['exa'] })
+  assert.deepEqual(tools.denyFilters[0] && [...tools.denyFilters[0]], ['mcp__exa__web_search_exa'])
+  ctx.dispose()
+  assert.deepEqual(gone.map((entry) => entry.serverName), ['local'])
+  assert.equal(gone[0].fiber, reported[0].fiber)
 })

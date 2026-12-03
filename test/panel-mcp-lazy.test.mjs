@@ -296,3 +296,195 @@ test('setDisabled on a profile row writes the policy, reports disabled, and hide
   assert.deepEqual(profile.tools.visible(), [])
   for (const cleanup of cleanups) cleanup()
 })
+
+test('statusAt reports apply, connection, shadow and fixed-mode state', async (t) => {
+  const home = tempHome(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-state-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, '.git'), { recursive: true })
+  mkdirSync(join(cwd, '.dsh'), { recursive: true })
+  writeFileSync(join(cwd, '.dsh', 'mcp.yml'), JSON.stringify({
+    servers: [
+      { serverName: 'pinned', transport: 'streamable-http', url: 'https://pinned.example/mcp', progressive: false },
+      { serverName: 'remote', transport: 'streamable-http', url: 'https://remote.example/mcp' }
+    ]
+  }))
+  const settings = {
+    boundary: '',
+    rootMarkers: ['.git'],
+    maxDepth: 4,
+    includeBoundary: false,
+    policyFiles: ['.dsh/pms.yml'],
+    mcpFiles: ['.dsh/mcp.yml'],
+    skillDirs: ['.dsh/skills'],
+    mcpLazyLoading: { enabled: true, eagerServers: [] },
+    instructions: { enabled: false, maxBytes: 1000 }
+  }
+  const gateway = gatewayFor({
+    env: { DSH_HOME: home },
+    dshHome: home,
+    settings,
+    onConfigChanged: async () => {},
+    ctx: {
+      get(name) {
+        if (name === 'agents') return { list: () => [] }
+        return undefined
+      },
+      loader: {
+        entries: () => [{
+          id: 'mcp-exa',
+          options: { name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'exa' } }
+        }]
+      }
+    }
+  })
+  gateway.getApplyState = () => ({ state: 'applying', kinds: ['mcp'] })
+  gateway.getConnectionStatus = (name) => (name === 'remote' ? { state: 'connecting', attempt: 0 } : null)
+  gateway.isShadowed = (name) => name === 'exa'
+
+  const snapshot = await gateway.statusAt(cwd)
+  assert.deepEqual(snapshot.apply, { state: 'applying', kinds: ['mcp'] })
+  const pinned = snapshot.mcp.find((row) => row.server === 'pinned')
+  assert.equal(pinned.modeLocked, true)
+  assert.equal(pinned.canToggleMode, false)
+  assert.match(pinned.modeReason, /progressive: false/)
+  const remote = snapshot.mcp.find((row) => row.server === 'remote')
+  assert.equal(remote.connection.state, 'connecting')
+  const exa = snapshot.mcp.find((row) => row.server === 'exa')
+  assert.equal(exa.shadowed, true)
+
+  settings.mcpLazyLoading.enabled = false
+  const disabled = await gateway.statusAt(cwd)
+  for (const row of disabled.mcp) {
+    assert.equal(row.canToggleMode, false)
+    assert.equal(row.modeLocked, true)
+    assert.match(row.modeReason, /总开关/)
+  }
+})
+
+test('every write returns the saved/apply split and the viewed snapshot', async (t) => {
+  const home = tempHome(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-write-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, '.git'), { recursive: true })
+  const settings = {
+    boundary: '',
+    rootMarkers: ['.git'],
+    maxDepth: 4,
+    includeBoundary: false,
+    policyFiles: ['.dsh/pms.yml'],
+    mcpFiles: ['.dsh/mcp.yml'],
+    skillDirs: ['.dsh/skills'],
+    mcpLazyLoading: { enabled: true, eagerServers: [] },
+    instructions: { enabled: false, maxBytes: 1000 }
+  }
+  const calls = []
+  const gateway = gatewayFor({
+    env: { DSH_HOME: home },
+    dshHome: home,
+    settings,
+    onConfigChanged: async (options) => {
+      calls.push(options)
+      return { state: 'applied', kinds: options.kinds }
+    },
+    ctx: {
+      get(name) {
+        if (name === 'agents') return { list: () => [{ session: { id: 's', header: { cwd } } }] }
+        return undefined
+      },
+      loader: {
+        entries: () => [{
+          id: 'mcp-exa',
+          options: { name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'exa' } }
+        }]
+      }
+    }
+  })
+  const eager = await gateway.setServerEager('exa', true, cwd)
+  assert.equal(eager.saved, true)
+  assert.equal(eager.apply.state, 'applied')
+  assert.deepEqual(eager.apply.kinds, ['mcp'])
+  assert.equal(eager.snapshot.ok, true)
+  assert.equal(eager.snapshot.mcp.find((row) => row.server === 'exa').loadingMode, 'eager')
+  assert.deepEqual(calls.at(-1), { kinds: ['mcp'], reason: 'panel' })
+
+  const lazy = await gateway.setLazyLoading(false, cwd)
+  assert.equal(lazy.saved, true)
+  assert.equal(lazy.snapshot.ok, true)
+  assert.equal(lazy.snapshot.mcp.find((row) => row.server === 'exa').loadingMode, 'eager')
+
+  const disabled = await gateway.setDisabled('skills', 'legacy', true, cwd)
+  assert.equal(disabled.saved, true)
+  assert.deepEqual(disabled.apply.kinds, ['skills'])
+  assert.equal(disabled.snapshot.ok, true)
+  assert.ok(calls.some((call) => call.force === true && call.kinds?.[0] === 'skills'))
+})
+
+test('a failed apply keeps saved=true, reloadError and the returned snapshot', async (t) => {
+  const home = tempHome(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-apply-fail-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, '.git'), { recursive: true })
+  const gateway = gatewayFor({
+    env: { DSH_HOME: home },
+    dshHome: home,
+    settings: {
+      boundary: '',
+      rootMarkers: ['.git'],
+      maxDepth: 4,
+      includeBoundary: false,
+      policyFiles: ['.dsh/pms.yml'],
+      mcpFiles: ['.dsh/mcp.yml'],
+      skillDirs: ['.dsh/skills'],
+      mcpLazyLoading: { enabled: true, eagerServers: [] },
+      instructions: { enabled: false, maxBytes: 1000 }
+    },
+    onConfigChanged: async () => ({ state: 'failed', kinds: ['mcp'], error: 'remount failed' }),
+    ctx: { get: () => undefined, loader: { entries: () => [] } }
+  })
+  const result = await gateway.setLazyLoading(false, cwd)
+  assert.equal(result.ok, true)
+  assert.equal(result.saved, true)
+  assert.equal(result.apply.state, 'failed')
+  assert.equal(result.reloadError, 'remount failed')
+  assert.equal(result.snapshot.ok, true)
+})
+
+test('retryApply forces the saved version to apply again and returns a snapshot', async (t) => {
+  const home = tempHome(t)
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-pms-panel-retry-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, '.git'), { recursive: true })
+  const calls = []
+  const gateway = gatewayFor({
+    env: { DSH_HOME: home },
+    dshHome: home,
+    settings: {
+      boundary: '',
+      rootMarkers: ['.git'],
+      maxDepth: 4,
+      includeBoundary: false,
+      policyFiles: ['.dsh/pms.yml'],
+      mcpFiles: ['.dsh/mcp.yml'],
+      skillDirs: ['.dsh/skills'],
+      mcpLazyLoading: { enabled: true, eagerServers: [] },
+      instructions: { enabled: false, maxBytes: 1000 }
+    },
+    onConfigChanged: async (options) => {
+      calls.push(options)
+      return { state: 'applied', kinds: ['mcp'] }
+    },
+    ctx: {
+      get(name) {
+        if (name === 'agents') return { list: () => [{ session: { id: 's', header: { cwd } } }] }
+        return undefined
+      },
+      loader: { entries: () => [] }
+    }
+  })
+  const result = await gateway.retryApply(cwd)
+  assert.equal(result.ok, true)
+  assert.equal(result.apply.state, 'applied')
+  assert.equal(result.snapshot.ok, true)
+  assert.deepEqual(calls.at(-1), { force: true, retry: true, reason: 'panel-retry' })
+})

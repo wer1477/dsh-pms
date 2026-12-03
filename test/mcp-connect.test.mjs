@@ -87,3 +87,26 @@ test('a failed mount disposes its scope and can be retried', async () => {
   assert.equal(entry.scopeKey, 'scope-1')
   assert.equal(attempts, 2)
 })
+
+test('the connector reports its mount fiber and retracts it on disposal', async () => {
+  const reported = []
+  const gone = []
+  const connector = createConnector({
+    ctx: {},
+    cwd: '/repo',
+    timeoutMs: 1000,
+    createScopeFn: () => ({ ctx: {}, async dispose() {} }),
+    scopeKeyOf: () => 'scope-1',
+    mountPlugin: async () => ({ active: true }),
+    onFiber: (serverName, fiber) => reported.push({ serverName, fiber }),
+    onFiberGone: (serverName, fiber) => gone.push({ serverName, fiber })
+  })
+  await connector.connect({ serverName: 'arxiv', config: { serverName: 'arxiv', transport: 'stdio', command: 'x' } })
+  assert.equal(reported.length, 1)
+  assert.equal(reported[0].serverName, 'arxiv')
+  assert.equal(reported[0].fiber.active, true)
+  connector.dispose()
+  assert.equal(gone.length, 1)
+  assert.equal(gone[0].serverName, 'arxiv')
+  assert.equal(gone[0].fiber, reported[0].fiber)
+})

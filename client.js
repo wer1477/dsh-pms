@@ -177,6 +177,29 @@ window.__ModuleLoader__.load({
 
     function stateLabel(kind, row) {
       if (row.disabled) return { text: '已禁用', color: COLORS.inactive };
+      const connection = row.connection;
+      if (connection && typeof connection === 'object') {
+        if (connection.state === 'connecting') return { text: '连接中…', color: COLORS.warn };
+        if (connection.state === 'reconnecting') {
+          return {
+            text: `重连中（${connection.attempt ?? '?'}/${connection.maxAttempts ?? '?'}）`,
+            color: COLORS.warn,
+            title: connection.lastError,
+          };
+        }
+        if (connection.state === 'waiting-credentials') {
+          return { text: '等待凭据', color: COLORS.warn, title: connection.lastError };
+        }
+        if (connection.state === 'failed') {
+          return { text: '连接失败', color: COLORS.error, title: connection.lastError };
+        }
+        if (connection.state === 'closed') {
+          return { text: '未连接', color: COLORS.inactive, title: connection.result?.cleanupError };
+        }
+      }
+      if (connection && connection.state === 'connected' && row.loadingMode === 'eager') {
+        return { text: '已连接', color: COLORS.active };
+      }
       if (row.catalogOk === false) return { text: `探测失败${row.catalogStage ? `（${row.catalogStage}）` : ''}`, color: COLORS.error };
       if (row.catalogOk === null || row.catalogOk === undefined) return { text: '未探测', color: COLORS.warn };
       return { text: '可用', color: COLORS.active };
@@ -206,6 +229,7 @@ window.__ModuleLoader__.load({
 
     function McpTable(props) {
       const rows = props.rows || [];
+      const busy = props.busy && typeof props.busy === 'object' ? props.busy : {};
       const lazy = {
         enabled: !props.lazy || props.lazy.enabled !== false,
         eagerServers: Array.isArray(props.lazy && props.lazy.eagerServers) ? props.lazy.eagerServers : [],
@@ -215,7 +239,7 @@ window.__ModuleLoader__.load({
           h('input', {
             type: 'checkbox',
             checked: lazy.enabled,
-            disabled: props.busy === '__lazy__',
+            disabled: busy.lazy !== undefined,
             onChange: (event) => props.onSetLazy(event.target.checked),
           }),
           'MCP 延迟加载（按需解锁工具）'),
@@ -242,8 +266,18 @@ window.__ModuleLoader__.load({
           const isLazy = row.loadingMode === undefined
             ? !lazy.eagerServers.includes(row.server)
             : row.loadingMode === 'lazy';
+          const modeBusy = busy[`mcp:${row.server}`] !== undefined;
+          const probeBusy = busy[`probe:${row.server}`] !== undefined;
+          const modeLocked = row.canToggleMode === false || row.modeLocked === true;
+          const modeTitle = row.modeReason
+            || (isLazy ? '点击设为常驻' : '点击设为延迟');
           return h(Row, { key: `${row.kind}:${row.server}`, dim: row.disabled },
-            h(Cell, null, h('div', null, row.server), row.description ? h('div', { style: styles.muted }, row.description) : null),
+            h(Cell, null,
+              h('div', null, row.server),
+              row.description ? h('div', { style: styles.muted }, row.description) : null,
+              !row.disabled && row.kind === 'global' && row.shadowed !== null && row.shadowed !== undefined
+                ? h('div', { style: styles.muted }, row.shadowed ? '按需：工具由 mcp_search 解锁' : '常驻：作用域遮蔽已解除')
+                : null),
             h(Cell, null, layerBadge(row.layer, row.layerDepth)),
             h(Cell, { mono: true, title: row.endpoint }, row.transport === 'stdio' ? `stdio · ${row.endpoint}` : `http · ${row.endpoint}`),
             h(Cell, { title: row.catalogSource === 'live' ? '实时注册表' : row.catalogSource === 'cache' ? '本地缓存' : '尚无目录' },
@@ -253,30 +287,38 @@ window.__ModuleLoader__.load({
                     && row.liveToolCount !== row.cachedToolCount
                   ? `${row.liveToolCount}（缓存 ${row.cachedToolCount}）`
                   : String(row.toolCount)),
-            h(Cell, null, h('span', { style: { color: state.color } }, state.text)),
+            h(Cell, null, h('span', { style: { color: state.color }, title: state.title }, state.text)),
             h(Cell, null,
               lazy.enabled
                 ? h('button', {
-                    style: { ...styles.button, borderColor: isLazy ? COLORS.warn : COLORS.active, color: isLazy ? COLORS.warn : COLORS.active },
-                    disabled: props.busy === row.server,
-                    title: isLazy ? '点击设为常驻' : '点击设为延迟',
-                    onClick: () => props.onSetEager(row, !isLazy),
-                  }, isLazy ? '延迟' : '常驻')
-                : h('span', { style: styles.muted }, '常驻')),
+                    style: {
+                      ...styles.button,
+                      borderColor: modeLocked ? COLORS.inactive : isLazy ? COLORS.warn : COLORS.active,
+                      color: modeLocked ? COLORS.inactive : isLazy ? COLORS.warn : COLORS.active,
+                    },
+                    disabled: modeBusy || modeLocked,
+                    title: modeTitle,
+                    'data-server': row.server,
+                    'data-action': 'mode',
+                    onClick: () => { if (!modeLocked) props.onSetEager(row, isLazy); },
+                  }, modeBusy ? '切换中…' : modeLocked ? '固定常驻' : isLazy ? '延迟' : '常驻')
+                : h('span', { style: styles.muted, title: row.modeReason || 'MCP 延迟加载总开关已关闭' }, '常驻')),
             h(Cell, null,
               h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
                 h(Toggle, {
                   disabled: row.disabled,
-                  busy: props.busy === row.server,
+                  busy: modeBusy || probeBusy,
                   onClick: () => props.onToggle(row, !row.disabled),
                 }),
                 row.canProbe && (row.toolCount === null || row.catalogOk === false)
                   ? h('button', {
                       style: styles.button,
-                      disabled: props.busy === row.server,
+                      disabled: modeBusy || probeBusy,
                       onClick: () => props.onProbe(row),
                       title: '连接一次，读回工具清单并缓存',
-                    }, '探测')
+                      'data-server': row.server,
+                      'data-action': 'probe',
+                    }, probeBusy ? '探测中…' : '探测')
                   : null,
               )),
           );
@@ -286,6 +328,7 @@ window.__ModuleLoader__.load({
 
     function SkillTable(props) {
       const rows = props.rows || [];
+      const busy = props.busy && typeof props.busy === 'object' ? props.busy : {};
       if (rows.length === 0) return h('div', { style: styles.muted }, '这个目录链没有可用的技能。');
       return h(
         'table',
@@ -304,7 +347,7 @@ window.__ModuleLoader__.load({
           h(Cell, null, row.modelInvocable === false ? (row.userInvocable === false ? '关闭' : '仅用户') : '可用'),
           h(Cell, null, h(Toggle, {
             disabled: row.disabled,
-            busy: props.busy === row.name,
+            busy: busy[`skills:${row.name}`] !== undefined,
             onClick: () => props.onToggle(row, !row.disabled),
           })),
         ))),
@@ -356,34 +399,22 @@ window.__ModuleLoader__.load({
     function BoundaryBar(props) {
       const boundary = props.boundary || {};
       const [input, setInput] = React.useState(typeof boundary.raw === 'string' ? boundary.raw : '');
-      const [feedback, setFeedback] = React.useState(null);
       React.useEffect(() => {
         setInput(typeof boundary.raw === 'string' ? boundary.raw : '');
       }, [boundary.raw]);
-      const busy = typeof props.busy === 'string' && (props.busy === '__boundary__' || props.busy.startsWith('boundary:'));
+      const busyKeys = props.busy && typeof props.busy === 'object' ? props.busy : {};
+      const busy = busyKeys.boundary !== undefined
+        || Object.keys(busyKeys).some((key) => key.startsWith('boundary:'));
       const include = boundary.includeBoundary === true;
       const apply = (nextBoundary, nextInclude) => {
-        setFeedback({ kind: 'muted', text: '保存中…' });
-        return Promise.resolve()
-          .then(() => props.onApply(nextBoundary, nextInclude))
-          .then((result) => {
-            if (result && result.reloadError) {
-              setFeedback({ kind: 'error', text: `已保存，但热重载失败：${result.reloadError}` });
-            } else {
-              setFeedback({ kind: 'ok', text: '已保存并热重载' });
-            }
-          })
-          .catch((error) => setFeedback({ kind: 'error', text: String((error && error.message) || error) }));
+        if (busy) return Promise.resolve(null);
+        return Promise.resolve().then(() => props.onApply(nextBoundary, nextInclude));
       };
       const modeText = boundary.mode === 'boundary' ? '母目录模式' : '.git 模式';
       const resolved = boundary.path ? `解析：${boundary.path}` : '解析：—';
       const outside = boundary.mode === 'marker' && typeof boundary.raw === 'string' && boundary.raw.length > 0
         ? '配置的母目录不在当前目录之上，本次按 .git 链计算。'
         : '';
-      const feedbackColor = !feedback ? undefined
-        : feedback.kind === 'error' ? COLORS.error
-          : feedback.kind === 'ok' ? COLORS.active
-            : COLORS.inactive;
       return h('div', { style: styles.boundaryBox },
         h('div', { style: styles.boundaryTitle }, '母目录配置'),
         h('div', { style: styles.boundaryRow },
@@ -411,7 +442,6 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.muted }, `模式：${modeText} · ${resolved} · 来源：${boundarySourceText(boundary)}`),
         ),
         outside ? h('div', { style: styles.muted }, outside) : null,
-        feedback ? h('div', { style: { ...styles.notice, color: feedbackColor } }, feedback.text) : null,
       );
     }
 
@@ -442,6 +472,7 @@ window.__ModuleLoader__.load({
      */
     function InheritanceTable(props) {
       const rows = props.rows || [];
+      const busy = props.busy && typeof props.busy === 'object' ? props.busy : {};
       if (rows.length === 0) return h('div', { style: styles.muted }, '这个目录没有可展示的祖先链。');
       return h('div', null,
         h('div', { style: styles.hint }, '从近到远排列：L0 是当前目录。被更近层隔离截断的上层灰显并标注「已截断」，不再参与 MCP、技能与提示词合并。'),
@@ -456,9 +487,8 @@ window.__ModuleLoader__.load({
           h('tbody', null, rows.map((layer) => {
             const state = layerState(layer);
             const tags = configTags(layer.config);
-            const anyBusy = typeof props.busy === 'string';
-            const inheritBusy = props.busy === `inherit:${layer.dir}`;
-            const boundaryBusy = props.busy === `boundary:${layer.dir}`;
+            const inheritBusy = busy[`inherit:${layer.dir}`] !== undefined;
+            const boundaryBusy = busy[`boundary:${layer.dir}`] !== undefined;
             return h('tr', { key: layer.dir, style: layer.active ? undefined : styles.disabledRow },
               h(Cell, null,
                 h('span', { style: styles.badge(layer.active ? '#3b82f6' : COLORS.inactive) },
@@ -478,18 +508,22 @@ window.__ModuleLoader__.load({
                     borderColor: layer.isolated ? COLORS.active : COLORS.warn,
                     color: layer.isolated ? COLORS.active : COLORS.warn,
                   },
-                  disabled: anyBusy || !layer.active,
+                  disabled: inheritBusy || !layer.active,
                   title: layer.active
                     ? (layer.isolated ? '移除该层的 inherit: false，恢复向上继承' : '在该层写入 inherit: false，截断更上层')
                     : '该层已被更近的隔离截断，需先恢复近层才能影响结果',
+                  'data-dir': layer.dir,
+                  'data-action': 'inherit',
                   onClick: () => props.onInherit(layer, !layer.isolated),
                 }, inheritBusy ? '处理中…' : layer.isolated ? '恢复继承' : '隔离此层'),
                 layer.isBoundary
                   ? h('span', { style: styles.badge(COLORS.inactive) }, '当前母目录')
                   : h('button', {
                       style: styles.button,
-                      disabled: anyBusy,
+                      disabled: boundaryBusy,
                       title: '把这一层写成全局母目录',
+                      'data-dir': layer.dir,
+                      'data-action': 'boundary',
                       onClick: () => props.onSetBoundary(layer),
                     }, boundaryBusy ? '设置中…' : '设为母目录'),
               )),
@@ -503,114 +537,239 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({ phase: 'idle', data: null, error: null });
       const [tab, setTab] = React.useState('mcp');
       const [cwdInput, setCwdInput] = React.useState('');
-      const [busy, setBusy] = React.useState(null);
+      const [busy, setBusy] = React.useState({});
+      const [notice, setNotice] = React.useState(null);
+
+      /* View identity: every directory switch or refresh gets a new token, and
+         every query/write gets a commit sequence. A late response may update
+         neither a newer view nor a newer operation's feedback. */
+      const viewRef = React.useRef({ token: 0, key: 'session', cwd: '', requested: 'session' });
+      const queryRef = React.useRef(0);
+      const commitRef = React.useRef(0);
+      const snapshotSeqRef = React.useRef(0);
+      const feedbackRef = React.useRef(0);
+      const busySeqRef = React.useRef(0);
+      const pendingRef = React.useRef(new Map());
+      const aliveRef = React.useRef(true);
+
+      React.useEffect(() => {
+        aliveRef.current = true;
+        return () => { aliveRef.current = false; };
+      }, []);
+
+      /** Start one busy target; an exclusive key ignores a duplicate click. */
+      const beginBusy = React.useCallback((key, exclusive) => {
+        if (exclusive !== false && pendingRef.current.has(key)) return undefined;
+        const token = busySeqRef.current + 1;
+        busySeqRef.current = token;
+        pendingRef.current.set(key, token);
+        setBusy((current) => ({ ...current, [key]: token }));
+        return token;
+      }, []);
+
+      /** Clear only the request that still owns the key. */
+      const endBusy = React.useCallback((key, token) => {
+        if (token === undefined) return;
+        if (pendingRef.current.get(key) === token) pendingRef.current.delete(key);
+        setBusy((current) => {
+          if (current[key] !== token) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+      }, []);
 
       const load = React.useCallback((cwd) => {
+        const trimmed = typeof cwd === 'string' ? cwd.trim() : '';
+        const nextView = {
+          token: viewRef.current.token + 1,
+          key: trimmed.length > 0 ? `manual:${trimmed}` : 'session',
+          cwd: trimmed,
+          requested: trimmed.length > 0 ? 'manual' : 'session',
+        };
+        viewRef.current = nextView;
+        const query = queryRef.current + 1;
+        queryRef.current = query;
+        const commit = commitRef.current + 1;
+        commitRef.current = commit;
+        feedbackRef.current += 1;
+        setNotice(null);
+        const busyToken = beginBusy('query', false);
         setState((current) => ({ ...current, phase: current.data ? 'refreshing' : 'loading', error: null }));
-        const request = typeof cwd === 'string' && cwd.trim().length > 0
-          ? callRemote('statusAt', { cwd: cwd.trim() })
+        const request = nextView.requested === 'manual'
+          ? callRemote('statusAt', { cwd: nextView.cwd })
           : callRemote('status', {});
-        Promise.resolve(request)
-          .then((data) => setState({ phase: 'ready', data, error: null }))
-          .catch((error) => setState((current) => ({ ...current, phase: current.data ? 'ready' : 'error', error: String(error && error.message || error) })));
-      }, []);
+        return Promise.resolve(request)
+          .then((data) => {
+            if (!aliveRef.current) return;
+            if (query !== queryRef.current || viewRef.current.token !== nextView.token) return;
+            if (commit < snapshotSeqRef.current) return;
+            snapshotSeqRef.current = commit;
+            setState({ phase: 'ready', data, error: null });
+          })
+          .catch((error) => {
+            if (!aliveRef.current) return;
+            if (query !== queryRef.current || viewRef.current.token !== nextView.token) return;
+            if (commit < snapshotSeqRef.current) return;
+            setState((current) => ({
+              ...current,
+              phase: current.data ? 'ready' : 'error',
+              error: String((error && error.message) || error),
+            }));
+          })
+          .finally(() => endBusy('query', busyToken));
+      }, [beginBusy, endBusy]);
 
       React.useEffect(() => {
         load('');
       }, [load]);
 
       /**
-       * Adopt a write RPC's returned snapshot.
+       * One write operation.
        *
-       * The remote already rebuilt the chain after its reload, so reusing it
-       * avoids a second round-trip and a frame with stale boundary state. A
-       * reload failure is shown as a warning; the write itself stays committed.
+       * The host returns the snapshot for the directory the user is viewing and
+       * the separate saved/apply result in the same round-trip, so this never
+       * issues a second status request after a successful write. A failed apply
+       * keeps the snapshot (the file is committed) and offers the same write as
+       * a retry.
        */
-      const adoptResult = React.useCallback((result, scope) => {
-        const next = result && result.snapshot;
-        const reloadError = result && result.reloadError;
-        if (next && next.ok) {
-          setState({
-            phase: 'ready',
-            data: next,
-            error: reloadError ? `热重载失败：${reloadError}（写入已保存）` : null,
-          });
-        } else {
-          load(scope && scope.requested === 'manual' ? scope.cwd : '');
-        }
-        return result;
-      }, [load]);
-
-      const applyBoundary = React.useCallback((boundary, includeBoundary, busyKey) => {
-        const scope = state.data && state.data.scope;
-        const args = { boundary, includeBoundary };
-        if (scope && scope.requested === 'manual') args.cwdChoice = scope.cwd;
-        setBusy(busyKey || '__boundary__');
+      const runWrite = React.useCallback(function runWrite(options) {
+        const key = options.key;
+        const view = viewRef.current;
+        if (pendingRef.current.has(key)) return Promise.resolve({ ok: false, skipped: true });
+        const commit = commitRef.current + 1;
+        commitRef.current = commit;
+        const feedback = feedbackRef.current + 1;
+        feedbackRef.current = feedback;
+        const busyToken = beginBusy(key, true);
+        if (busyToken === undefined) return Promise.resolve({ ok: false, skipped: true });
+        setNotice({ kind: 'muted', text: options.pendingText || '保存中…' });
+        const payload = { ...(options.args || {}) };
+        if (view.requested === 'manual') payload.cwdChoice = view.cwd;
         return Promise.resolve()
-          .then(() => callRemote('setBoundary', args))
-          .then((result) => adoptResult(result, scope))
-          .finally(() => setBusy(null));
-      }, [state.data, adoptResult]);
+          .then(() => callRemote(options.method, payload))
+          .then((result) => {
+            if (!result || result.ok === false) {
+              throw new Error((result && result.error) || '远端返回失败');
+            }
+            if (!aliveRef.current) return result;
+            const snapshot = result.snapshot;
+            if (viewRef.current.token === view.token && commit >= snapshotSeqRef.current && snapshot && snapshot.ok) {
+              snapshotSeqRef.current = commit;
+              setState({ phase: 'ready', data: snapshot, error: null });
+            }
+            if (feedback === feedbackRef.current) {
+              const apply = result.apply
+                || (result.reloadError ? { state: 'failed', error: result.reloadError } : { state: 'applied' });
+              if (apply.state === 'failed' || result.reloadError) {
+                const reason = apply.error || result.reloadError || '未知错误';
+                setNotice({
+                  kind: 'error',
+                  text: `已保存，但热重载失败：${reason}`,
+                  retry: () => runWrite(options),
+                });
+              } else if (apply.state === 'applying') {
+                setNotice({ kind: 'muted', text: '已保存，正在应用到运行中的 Agent…' });
+              } else {
+                setNotice({ kind: 'ok', text: options.successText || '已保存并应用' });
+              }
+            }
+            if ((!snapshot || !snapshot.ok) && options.refresh && aliveRef.current
+                && viewRef.current.token === view.token) {
+              const current = viewRef.current;
+              load(current.requested === 'manual' ? current.cwd : '');
+            }
+            return result;
+          })
+          .catch((error) => {
+            const message = String((error && error.message) || error);
+            if (aliveRef.current && feedback === feedbackRef.current) {
+              setNotice({
+                kind: 'error',
+                text: `操作失败：${message}`,
+                retry: () => runWrite(options),
+              });
+            }
+            return { ok: false, error: message };
+          })
+          .finally(() => endBusy(key, busyToken));
+      }, [beginBusy, endBusy, load]);
 
-      const setInherit = React.useCallback((layer, inherit) => {
-        const scope = state.data && state.data.scope;
-        const args = { dir: layer.dir, inherit };
-        if (scope && scope.requested === 'manual') args.cwdChoice = scope.cwd;
-        setBusy(`inherit:${layer.dir}`);
-        Promise.resolve()
-          .then(() => callRemote('setLayerInherit', args))
-          .then((result) => adoptResult(result, scope))
-          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
-          .finally(() => setBusy(null));
-      }, [state.data, adoptResult]);
+      const applyBoundary = React.useCallback((boundary, includeBoundary) => runWrite({
+        key: 'boundary',
+        method: 'setBoundary',
+        args: { boundary, includeBoundary },
+        pendingText: '保存母目录…',
+        successText: '母目录已保存并应用',
+      }), [runWrite]);
+
+      const setInherit = React.useCallback((layer, inherit) => runWrite({
+        key: `inherit:${layer.dir}`,
+        method: 'setLayerInherit',
+        args: { dir: layer.dir, inherit },
+        pendingText: '写入继承设置…',
+        successText: inherit ? '已恢复继承并应用' : '已隔离该层并应用',
+      }), [runWrite]);
 
       const setBoundaryTo = React.useCallback((layer) => {
         const include = state.data && state.data.boundary
           ? state.data.boundary.includeBoundary === true
           : false;
-        return applyBoundary(layer.dir, include, `boundary:${layer.dir}`)
-          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })));
-      }, [state.data, applyBoundary]);
+        return runWrite({
+          key: `boundary:${layer.dir}`,
+          method: 'setBoundary',
+          args: { boundary: layer.dir, includeBoundary: include },
+          pendingText: '设置母目录…',
+          successText: '母目录已保存并应用',
+        });
+      }, [state.data, runWrite]);
 
-      const probeRow = React.useCallback((row) => {
-        const scope = state.data && state.data.scope;
-        setBusy(row.server);
-        Promise.resolve()
-          .then(() => callRemote('probe', { cwdChoice: scope ? scope.cwd : '', serverName: row.server }))
-          .then(() => load(scope && scope.requested === 'manual' ? scope.cwd : ''))
-          .catch((error) => setState((current) => ({ ...current, error: String((error && error.message) || error) })))
-          .finally(() => setBusy(null));
-      }, [state.data, load]);
+      const probeRow = React.useCallback((row) => runWrite({
+        key: `probe:${row.server}`,
+        method: 'probe',
+        args: { serverName: row.server },
+        pendingText: '正在探测服务器…',
+        successText: '探测完成',
+        refresh: true,
+      }), [runWrite]);
 
       const toggle = React.useCallback((kind, row, disabled) => {
         const name = kind === 'mcp' ? row.server : row.name;
-        setBusy(name);
-        const args = { kind, name, disabled };
-        if (state.data && state.data.scope && state.data.scope.requested === 'manual') args.cwdChoice = state.data.scope.cwd;
-        Promise.resolve()
-          .then(() => callRemote('setDisabled', args))
-          .then(() => load(state.data && state.data.scope && state.data.scope.requested === 'manual' ? state.data.scope.cwd : ''))
-          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
-          .finally(() => setBusy(null));
-      }, [state.data, load]);
+        return runWrite({
+          key: `${kind}:${name}`,
+          method: 'setDisabled',
+          args: { kind, name, disabled },
+          pendingText: kind === 'mcp' ? '保存服务器开关…' : '保存技能开关…',
+          successText: disabled ? '已禁用并应用' : '已启用并应用',
+        });
+      }, [runWrite]);
 
-      const setLazyLoading = React.useCallback((enabled) => {
-        setBusy('__lazy__');
-        Promise.resolve()
-          .then(() => callRemote('setLazyLoading', { enabled }))
-          .then(() => load(state.data && state.data.scope && state.data.scope.requested === 'manual' ? state.data.scope.cwd : ''))
-          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
-          .finally(() => setBusy(null));
-      }, [state.data, load]);
+      const setLazyLoading = React.useCallback((enabled) => runWrite({
+        key: 'lazy',
+        method: 'setLazyLoading',
+        args: { enabled },
+        pendingText: enabled ? '正在恢复延迟加载…' : '正在切换为常驻…',
+        successText: enabled ? '已开启延迟加载并应用' : '已切换为全部常驻并应用',
+      }), [runWrite]);
 
-      const setServerEager = React.useCallback((row, eager) => {
-        setBusy(row.server);
-        Promise.resolve()
-          .then(() => callRemote('setServerEager', { serverName: row.server, eager }))
-          .then(() => load(state.data && state.data.scope && state.data.scope.requested === 'manual' ? state.data.scope.cwd : ''))
-          .catch((error) => setState((current) => ({ ...current, error: String(error && error.message || error) })))
-          .finally(() => setBusy(null));
-      }, [state.data, load]);
+      const setServerEager = React.useCallback((row, isLazy) => runWrite({
+        key: `mcp:${row.server}`,
+        method: 'setServerEager',
+        /* The button reports the current state: lazy → target eager=true,
+           eager → target eager=false. */
+        args: { serverName: row.server, eager: isLazy === true },
+        pendingText: '正在切换加载模式…',
+        successText: isLazy ? '已切换为常驻并应用' : '已切换为延迟并应用',
+      }), [runWrite]);
+
+      const retryApply = React.useCallback(() => runWrite({
+        key: 'retry-apply',
+        method: 'retryApply',
+        args: {},
+        pendingText: '正在重试应用…',
+        successText: '已重新应用配置',
+        refresh: true,
+      }), [runWrite]);
 
       const data = state.data;
       const tabs = [
@@ -642,6 +801,22 @@ window.__ModuleLoader__.load({
           : null,
         data && data.boundary
           ? h(BoundaryBar, { boundary: data.boundary, busy, onApply: applyBoundary })
+          : null,
+        data && data.apply && data.apply.state === 'applying'
+          ? h('div', { style: { ...styles.muted, marginTop: 8 } }, '正在应用配置到运行中的 Agent…')
+          : null,
+        data && data.apply && data.apply.state === 'failed'
+          ? h('div', { style: { color: COLORS.error, marginTop: 8 } },
+              h('span', null, `上次应用失败：${data.apply.error || '未知错误'}（配置已保存）`),
+              h('button', {
+                style: { ...styles.button, marginLeft: 8 },
+                onClick: retryApply,
+              }, '重试应用'))
+          : null,
+        notice
+          ? h('div', { style: { ...styles.notice, marginTop: 8, color: notice.kind === 'error' ? COLORS.error : notice.kind === 'ok' ? COLORS.active : COLORS.inactive } },
+              h('span', null, notice.text),
+              notice.retry ? h('button', { style: { ...styles.button, marginLeft: 8 }, onClick: notice.retry }, '重试') : null)
           : null,
         state.error ? h('div', { style: { color: COLORS.error, marginTop: 8 } }, `操作失败：${state.error}`) : null,
         state.phase === 'loading' ? h('div', { style: { ...styles.muted, marginTop: 10 } }, '正在读取分层配置…') : null,
